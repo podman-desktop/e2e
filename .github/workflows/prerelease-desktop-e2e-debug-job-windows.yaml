@@ -72,7 +72,7 @@ jobs:
 
     - name: Fetch Podman version
       id: fetch-podman
-      uses: redhat-actions/podman-install/.github/actions/fetch-latest-podman-version-windows@4a5b244246ee7d71f896e53bbde9d98a503ddb9b
+      uses: redhat-actions/podman-install/.github/actions/fetch-latest-podman-version-windows@9dae63d3196a33b7e35516387f5adb6a409bdff3
       with:
         version_input: ${{ steps.extract-version.outputs.podman_version }}
         file_type: 'msi'
