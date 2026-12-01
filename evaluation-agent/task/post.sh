@@ -19,8 +19,9 @@ formatter=/etc/codex/skills/evaluate-e2e-results/scripts/slack_formatter.py
 # `\` on Windows. The skill lists every failed test, up to its 20-failure
 # budget; past it, truncated_count must account for each one it left out.
 # A globalSetup error fails the run before any test exists to count, so it is
-# only in the top-level errors, and the skill reports it as a failure. With
-# no such errors, every listed test must be one that failed.
+# only in the top-level errors, and the skill reports it as a failure. Such an
+# entry names no failed test, so a listed test that did not fail is allowed
+# only once per top-level error.
 if ! problems="$(jq -nr --slurpfile r "$report" --slurpfile s "$results" '
   def key: [.[0], ((.[1] // "") | gsub("\\\\"; "/") | split("/") | last)];
   ($r[0]) as $r | ($s[0].stats // {}) as $st
@@ -46,8 +47,9 @@ if ! problems="$(jq -nr --slurpfile r "$report" --slurpfile s "$results" '
       (if $errors > 0 and ($r.failures | length) == 0
        then "json-results.json has \($errors) top-level error(s) but failures is empty"
        else empty end),
-      (if $errors == 0 and ($unknown | length) > 0
-       then "failures lists \($unknown | length) test(s) that did not fail: "
+      (if ($unknown | length) > $errors
+       then "failures lists \($unknown | length) test(s) that did not fail, "
+            + "json-results.json has \($errors) top-level error(s): "
             + ($unknown[:5] | map("\(.[1]): \(.[0])") | join("; "))
        else empty end),
       (if $r.truncated == true then
