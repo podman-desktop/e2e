@@ -557,16 +557,26 @@ if ($extTests -eq "1") {
 # Cleaning up (secrets, env. vars.)
 Cleanup-Environment
 
-# Cleaning up executables
-$exeNames = @("docker-compose", "kubectl", "kind", "minikube", "crc") 
-Write-host "Clean up executables: $exeNames"
+# Cleaning up executables (best effort, must never fail the run)
+$exeNames = @("docker-compose", "kubectl", "kind", "minikube", "crc")
+Write-Host "Clean up executables: $exeNames"
 foreach ($executable in $exeNames) {
-    if(Command-Exists $executable) {
-        Write-host "Removing $executable from path"
-        $exePath = (Get-Command $executable).Source
-        Remove-Item -Path $exePath
-    } else {
-        Write-host "$executable not found, nothing to remove."
+    # Only match applications, so an alias or function (e.g. curl in Windows PowerShell 5.1) is never picked up
+    $cmd = Get-Command $executable -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cmd) {
+        Write-Host "$executable not found, nothing to remove."
+        continue
+    }
+    $exePath = $cmd.Source
+    Write-Host "Removing $executable from $exePath"
+    try {
+        Remove-Item -LiteralPath $exePath -Force -ErrorAction Stop
+    } catch {
+        # Handled on purpose: a failure here (e.g. crc.exe installed by an MSI under
+        # Program Files, which the non-admin user cannot delete) must not write to the
+        # error stream, as that would make the whole script exit non-zero and trigger
+        # a full re-run of the suite in the runner image.
+        Write-Warning "Could not remove $executable at ${exePath}: $($_.Exception.Message)"
     }
 }
 
