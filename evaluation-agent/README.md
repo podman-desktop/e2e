@@ -32,8 +32,12 @@ The output schema checks the report's shape. `post.sh` checks that it describes
 - `summary.passed/failed/skipped/flaky/total` equal Playwright's
   `stats.expected/unexpected/skipped/flaky` (and their sum);
 - `summary.duration_s` matches `stats.duration` (ms → s, ±0.02);
-- failures are listed when `failed > 0`, and `skipped_analysis` is present when
-  `skipped > 0`.
+- `failures` lists every failed test in `json-results.json`, matched by title
+  and spec file name; past the skill's 20-failure budget, `truncated_count`
+  accounts for each one left out;
+- `failures` is not empty when `json-results.json` has top-level `errors` (a
+  `globalSetup` failure, with no test counted);
+- `skipped_analysis` is present when `skipped > 0`.
 
 Then it removes the null fields that the schema requires and the skill omits,
 adds the run's start time and, when the skill hit its 20-failure budget, the
@@ -93,9 +97,11 @@ webhook, but never the model key or the results:
 
 - name: post-evaluation-to-slack
   runAfter: [evaluate-results]
-  timeout: 2m
+  timeout: 3m
   when:
   - {input: $(tasks.evaluate-results.results.summary), operator: notin, values: [SKIP]}
+  # Makes Tekton resolve the result used in subPath below.
+  - {input: $(tasks.correlate.results.workspace-resources-path), operator: notin, values: [""]}
   taskRef:
     resolver: bundles
     params:
@@ -115,7 +121,9 @@ The Slack task needs the same `when` on the `correlate` result as
 posts the `summary` overview as one message. With it, it posts each message of
 `digest.json` in order, 2 s apart, at most 15 per run (the 15th says how many
 more were left out), and falls back to the overview when the file is missing,
-a link, over 256 KiB or not a list of messages.
+a link, over 256 KiB or not a list of messages. It stops posting after 90 s, so
+a slow Slack cannot run it into its pipelineTask timeout, which would fail the
+PipelineRun.
 
 Bind the `agent-runner` ServiceAccount (no token) to both tasks with
 `taskRunSpecs`, as shown in the agent-runner README.

@@ -85,7 +85,7 @@ jobs:
 
     - name: Install Podman
       id: podman-install
-      uses: redhat-actions/podman-install@aea6ff44f2a4a82da13d22061ce73443a125925d # v0.3.0
+      uses: redhat-actions/podman-install@9dae63d3196a33b7e35516387f5adb6a409bdff3 # v0.3.0
       with:
         podman-version-input: ${{ github.event.inputs.podman_version || 'latest' }}
         github-token: ${{ secrets.GITHUB_TOKEN }}

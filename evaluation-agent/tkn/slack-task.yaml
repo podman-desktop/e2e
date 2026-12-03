@@ -53,11 +53,6 @@ spec:
     env:
     - name: HOME
       value: /tekton/home
-    - name: SLACK_WEBHOOK_URL
-      valueFrom:
-        secretKeyRef:
-          name: $(params.webhook-secret)
-          key: url
     - name: SLACK_TEXT
       value: $(params.text)
     - name: SLACK_WORKFLOW_VAR
@@ -66,6 +61,13 @@ spec:
       value: $(workspaces.digest.bound)
     - name: DIGEST_PATH
       value: $(workspaces.digest.path)
+    # Last: Kubernetes expands $(VAR) only to variables declared earlier, so
+    # digest text holding $(SLACK_WEBHOOK_URL) cannot pull in the secret.
+    - name: SLACK_WEBHOOK_URL
+      valueFrom:
+        secretKeyRef:
+          name: $(params.webhook-secret)
+          key: url
     securityContext:
       runAsNonRoot: true
       readOnlyRootFilesystem: true
@@ -85,6 +87,9 @@ spec:
       MAX_PART = 4000         # characters per message
       MAX_PARTS = 15          # messages per run
       PAUSE_S = 2             # between messages, to keep them in order
+      REQUEST_S = 10          # per request
+      DEADLINE_S = 90         # for all messages: a pipelineTask timeout fails
+                              # the PipelineRun, which onError cannot prevent
 
       url = os.environ["SLACK_WEBHOOK_URL"]
       var = os.environ["SLACK_WORKFLOW_VAR"]
@@ -128,20 +133,35 @@ spec:
           return parts
 
 
+      def retry_after(headers, left):
+          """Seconds to wait from Retry-After (5 when missing or a date), or None
+          when the wait and the retry do not fit in the time left."""
+          try:
+              wait = max(0, int(headers.get("Retry-After") or 5))
+          except ValueError:
+              wait = 5
+          return wait if wait + REQUEST_S < left else None
+
+
       def post(text):
           body = json.dumps({var: text}, ensure_ascii=False).encode()
-          request = urllib.request.Request(
-              url, data=body, method="POST", headers={"Content-Type": "application/json"})
           for attempt in (1, 2):
+              left = deadline - time.monotonic()
+              if left < 1:
+                  return "deadline"
               try:
-                  with urllib.request.urlopen(request, timeout=30) as response:
+                  request = urllib.request.Request(
+                      url, data=body, method="POST", headers={"Content-Type": "application/json"})
+                  with urllib.request.urlopen(request, timeout=min(REQUEST_S, left)) as response:
                       return response.status
               except urllib.error.HTTPError as e:
-                  if e.code != 429 or attempt == 2:
+                  wait = retry_after(e.headers, deadline - time.monotonic())
+                  if e.code != 429 or attempt == 2 or wait is None:
                       return e.code
-                  time.sleep(min(int(e.headers.get("Retry-After") or 5), 30))
-              except OSError as e:
-                  print(f"  error: {e}")
+                  time.sleep(wait)
+              except Exception as e:
+                  # The type only: some messages carry the URL, which is the secret.
+                  print(f"  error: {type(e).__name__}")
                   return None
 
 
@@ -152,11 +172,16 @@ spec:
               sys.exit("ERROR: no digest to post")
           parts = [text]
 
+      deadline = time.monotonic() + DEADLINE_S
       failed = 0
       for i, text in enumerate(parts, 1):
           if i > 1:
               time.sleep(PAUSE_S)
           status = post(text)
+          if status == "deadline":
+              print(f"stopped after {DEADLINE_S}s: messages {i}-{len(parts)} not posted")
+              failed += len(parts) - i + 1
+              break
           print(f"message {i}/{len(parts)}: Slack responded {status}")
           failed += status != 200
       sys.exit(1 if failed else 0)
