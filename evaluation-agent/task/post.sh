@@ -16,8 +16,11 @@ formatter=/etc/codex/skills/evaluate-e2e-results/scripts/slack_formatter.py
 # Playwright stats: expected=passed, unexpected=failed; duration is in ms.
 # A failed test is matched by title and spec file name: the report has
 # repo-relative paths, json-results.json paths relative to the test dir, with
-# `\` on Windows. The skill lists every failed test, up to its 20-failure
-# budget; past it, truncated_count must account for each one it left out.
+# `\` on Windows. Failed tests in different describe blocks or directories can
+# share that key, so a key must be listed as often as it failed, and an entry
+# listed more often counts once. The skill lists every failed test, up to its
+# 20-failure budget; past it, truncated_count must account for each one it left
+# out.
 # A globalSetup error fails the run before any test exists to count, so it is
 # only in the top-level errors, and the skill reports it as a failure. Such an
 # entry names no failed test, so a listed test that did not fail is allowed
@@ -33,9 +36,12 @@ if ! problems="$(jq -nr --slurpfile r "$report" --slurpfile s "$results" '
      | [$spec.title, $spec.file] | key] as $failed
   | ($failed | unique) as $failed_keys
   | [$r.failures[]? | [.test, .spec_file] | key] as $listed
-  | ($failed_keys - $listed) as $missing
+  | ($failed | group_by(.) | map(.[0] as $k
+      | {key: $k, failed: length, listed: ([$listed[] | select(. == $k)] | length)}))
+      as $by_key
+  | ($by_key | map(select(.listed < .failed))) as $missing
+  | ($by_key | map([.listed, .failed] | min) | add // 0) as $matched
   | ($listed - $failed_keys) as $unknown
-  | [$listed[] | select(IN($failed_keys[]))] as $matched
   | (($s[0].errors // []) | length) as $errors
   | [ ($want | to_entries[]
         | select($r.summary[.key] != .value)
@@ -53,12 +59,14 @@ if ! problems="$(jq -nr --slurpfile r "$report" --slurpfile s "$results" '
             + ($unknown[:5] | map("\(.[1]): \(.[0])") | join("; "))
        else empty end),
       (if $r.truncated == true then
-         (if ($matched | length) + ($r.truncated_count // 0) != ($failed | length)
-          then "failures lists \($matched | length) failed test(s) and truncated_count says \($r.truncated_count // 0) more, json-results.json has \($failed | length)"
+         (if $matched + ($r.truncated_count // 0) != ($failed | length)
+          then "failures lists \($matched) failed test(s) and truncated_count says \($r.truncated_count // 0) more, json-results.json has \($failed | length)"
           else empty end)
        elif ($missing | length) > 0
-       then "failures omits \($missing | length) failed test(s): "
-            + ($missing[:5] | map("\(.[1]): \(.[0])") | join("; "))
+       then "failures omits \($missing | map(.failed - .listed) | add) failed test(s): "
+            + ($missing[:5] | map("\(.key[1]): \(.key[0])"
+                + (if .failed > 1 then " (listed \(.listed) of \(.failed))" else "" end))
+               | join("; "))
        else empty end),
       (if $r.summary.skipped > 0 and ($r.skipped_analysis | type) != "object"
        then "summary reports skipped tests but skipped_analysis is null" else empty end)
