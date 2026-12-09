@@ -81,15 +81,25 @@ spec:
       #!/usr/bin/env bash
       set -u
       exec python3 -I - <<'PY'
-      import json, os, stat, sys, time, urllib.error, urllib.request
+      import json, os, signal, stat, sys, time, urllib.error, urllib.request
 
       MAX_FILE = 256 * 1024   # digest.json, bytes
       MAX_PART = 4000         # characters per message
       MAX_PARTS = 15          # messages per run
       PAUSE_S = 2             # between messages, to keep them in order
-      REQUEST_S = 10          # per request
+      REQUEST_S = 10          # per socket operation
       DEADLINE_S = 90         # for all messages: a pipelineTask timeout fails
                               # the PipelineRun, which onError cannot prevent
+
+
+      class Deadline(BaseException):
+          """Raised by SIGALRM at DEADLINE_S, also inside a request: the urlopen
+          timeout is per socket operation and per address, so one request to a
+          host whose traffic is dropped can take REQUEST_S for every address."""
+
+
+      def on_alarm(signum, frame):
+          raise Deadline
 
       url = os.environ["SLACK_WEBHOOK_URL"]
       var = os.environ["SLACK_WORKFLOW_VAR"]
@@ -146,13 +156,10 @@ spec:
       def post(text):
           body = json.dumps({var: text}, ensure_ascii=False).encode()
           for attempt in (1, 2):
-              left = deadline - time.monotonic()
-              if left < 1:
-                  return "deadline"
               try:
                   request = urllib.request.Request(
                       url, data=body, method="POST", headers={"Content-Type": "application/json"})
-                  with urllib.request.urlopen(request, timeout=min(REQUEST_S, left)) as response:
+                  with urllib.request.urlopen(request, timeout=REQUEST_S) as response:
                       return response.status
               except urllib.error.HTTPError as e:
                   wait = retry_after(e.headers, deadline - time.monotonic())
@@ -173,17 +180,21 @@ spec:
           parts = [text]
 
       deadline = time.monotonic() + DEADLINE_S
-      failed = 0
-      for i, text in enumerate(parts, 1):
-          if i > 1:
-              time.sleep(PAUSE_S)
-          status = post(text)
-          if status == "deadline":
-              print(f"stopped after {DEADLINE_S}s: messages {i}-{len(parts)} not posted")
-              failed += len(parts) - i + 1
-              break
-          print(f"message {i}/{len(parts)}: Slack responded {status}")
-          failed += status != 200
+      signal.signal(signal.SIGALRM, on_alarm)
+      signal.setitimer(signal.ITIMER_REAL, DEADLINE_S)
+      failed = done = 0
+      try:
+          for i, text in enumerate(parts, 1):
+              if i > 1:
+                  time.sleep(PAUSE_S)
+              status = post(text)
+              print(f"message {i}/{len(parts)}: Slack responded {status}")
+              failed += status != 200
+              done = i
+      except Deadline:
+          print(f"stopped after {DEADLINE_S}s: messages {done + 1}-{len(parts)} not posted")
+          failed += len(parts) - done
+      signal.setitimer(signal.ITIMER_REAL, 0)
       sys.exit(1 if failed else 0)
       PY
     resources:
