@@ -416,14 +416,50 @@ try {
 
         # Start the process as admin and run the temporary script file
         $process = Start-Process powershell.exe -ArgumentList "-NoProfile", "-ExecutionPolicy Bypass", "-File", $tempScriptFile -Verb RunAs -PassThru
-        $waitResult = $null
+
+        # While waiting, tail the command output files and stream the new content
+        # into the step log, so the remote progress is visible from the pipeline.
+        # The offset approach prints only bytes appended since the previous tick;
+        # 'ReadWrite' share is required because the command's redirection keeps
+        # the files open for writing. A transient open failure just skips a tick.
+        function Get-AppendedContent($Path, $LastOffset) {
+            $offset = $LastOffset
+            if (-not (Test-Path -LiteralPath $Path)) { return @{ Text = ''; Offset = $offset } }
+            try {
+                $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                try {
+                    if ($stream.Length -lt $offset) { $offset = 0 }
+                    $stream.Seek($offset, [System.IO.SeekOrigin]::Begin) | Out-Null
+                    $text = (New-Object System.IO.StreamReader($stream)).ReadToEnd()
+                    return @{ Text = $text; Offset = $stream.Length }
+                } finally { $stream.Dispose() }
+            } catch { return @{ Text = ''; Offset = $offset } }
+        }
+
+        $offsetOut = 0
+        $offsetErr = 0
+        $deadline = if ($WaitForCommand) { [System.DateTime]::MaxValue } else { (Get-Date).AddSeconds($WaitTimeout) }
         if ($WaitForCommand) {
             write-host "Starting process with script awaiting until it is finished..."
-            $waitResult = $process.WaitForExit()
         } else {
             write-host "Starting process with script awaiting for $WaitTimeout sec"
-            $waitResult = $process.WaitForExit($WaitTimeout * 1000)
         }
+        while (-not $process.HasExited -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 30
+            $tailOut = Get-AppendedContent -Path $outputFile -LastOffset $offsetOut
+            $offsetOut = $tailOut.Offset
+            if ($tailOut.Text) { Write-Host $tailOut.Text.TrimEnd("`r`n") }
+            $tailErr = Get-AppendedContent -Path $errorFile -LastOffset $offsetErr
+            $offsetErr = $tailErr.Offset
+            if ($tailErr.Text) { Write-Host "[stderr] $($tailErr.Text.TrimEnd("`r`n"))" }
+        }
+        $waitResult = $process.HasExited
+        # process exited or timed out: flush any content appended since the last tick
+        $tailOut = Get-AppendedContent -Path $outputFile -LastOffset $offsetOut
+        if ($tailOut.Text) { Write-Host $tailOut.Text.TrimEnd("`r`n") }
+        $tailErr = Get-AppendedContent -Path $errorFile -LastOffset $offsetErr
+        if ($tailErr.Text) { Write-Host "[stderr] $($tailErr.Text.TrimEnd("`r`n"))" }
+
         Write-Host "Process ID: $($process.Id)"
         if ($waitResult) {
             Write-Host "Process completed waiting successfully."
