@@ -104,7 +104,7 @@ spec:
     description: Base repository fork/org
     default: 'podman-desktop'
   - name: branch
-    description: Repository branch or tag to checkout
+    description: Repository branch, tag or full commit SHA to checkout (shallow, detached HEAD)
     default: 'main'
   - name: ext-repo
     description: Extension repository name
@@ -113,7 +113,7 @@ spec:
     description: Extension repository fork
     default: "''"
   - name: ext-branch
-    description: Extension branch or tag to checkout
+    description: Extension branch, tag or full commit SHA to checkout (shallow, detached HEAD)
     default: "''"
   - name: ext-tests
     description: Whether to run E2E tests from the extension

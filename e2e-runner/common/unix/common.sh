@@ -175,7 +175,9 @@ cleanup_environment() {
     cleanup_deferred_secrets
 }
 
-# Clone repository and checkout specific branch
+# Clone repository and checkout the given ref (branch, tag or commit SHA).
+# The checkout is shallow (depth 1), like actions/checkout, to avoid
+# pulling the full history of repositories that are several GB in size.
 clone_checkout() {
     local_repo=$1
     local_fork=$2
@@ -186,6 +188,13 @@ clone_checkout() {
     case "$local_repo" in
         ""|.|..|*/*) echo "ERROR: invalid repository name '$local_repo'"; exit 1 ;;
     esac
+    # An empty branch means the remote default branch
+    if [ -z "$local_branch" ]; then
+        echo "No branch specified, using the remote default branch"
+        local_ref="HEAD"
+    else
+        local_ref="$local_branch"
+    fi
     repositoryURL="$local_git_provider_url/$local_fork/$local_repo.git"
     repo_path="$workingDir/$local_repo"
     echo "Working Dir: $workingDir"
@@ -205,15 +214,28 @@ clone_checkout() {
         fi
     fi
     if [ ! -d "$repo_path" ]; then
-        echo "Checking out $repositoryURL"
-        git clone "$repositoryURL" "$repo_path" || { echo "ERROR: failed to clone $repositoryURL"; exit 1; }
+        echo "Initializing $repo_path for $repositoryURL"
+        { git init -q "$repo_path" && git -C "$repo_path" remote add origin "$repositoryURL"; } \
+            || { echo "ERROR: failed to initialize $repo_path"; exit 1; }
     fi
 
     cd "$repo_path" || exit 1
-    echo "Fetching all branches and tags"
-    git fetch --all || { echo "ERROR: failed to fetch refs for $local_repo"; exit 1; }
-    echo "Checking out branch: $local_branch"
-    git checkout "$local_branch" || { echo "ERROR: failed to checkout branch $local_branch in $local_repo"; exit 1; }
+    echo "Fetching $local_ref from $repositoryURL (depth 1)"
+    if ! git -c protocol.version=2 fetch --depth 1 --no-tags origin "$local_ref"; then
+        echo "ERROR: failed to fetch '$local_ref' from $repositoryURL"
+        # A shallow fetch only accepts full commit SHAs; abbreviated ones
+        # fail with a generic 'couldn't find remote ref', so add a hint.
+        if [[ "$local_ref" =~ ^[0-9a-fA-F]{7,39}$ ]]; then
+            echo "HINT: '$local_ref' looks like an abbreviated SHA; abbreviated SHAs are not supported by a shallow fetch, pass the full 40-character SHA"
+        fi
+        exit 1
+    fi
+    # --force discards local edits to tracked files, e.g. the package.json
+    # change made by extension runs; untracked files such as node_modules
+    # are kept.
+    git checkout --force --detach FETCH_HEAD \
+        || { echo "ERROR: failed to check out '$local_ref' in $local_repo"; exit 1; }
+    echo "Checked out $local_ref at $(git log -1 --format='%H (%s)')"
 }
 
 # Copy files if source exists
