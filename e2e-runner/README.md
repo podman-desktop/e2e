@@ -355,7 +355,7 @@ podman run --rm -d --name e2e-runner-run \
 | `--targetFolder` | Working directory on target host | - | `pd-e2e` |
 | `--resultsFolder` | Results subdirectory | `results` | `results` |
 | `--fork` | Podman Desktop repo fork | `podman-desktop` | `containers` |
-| `--branch` | Repository branch/tag | `main` | `v1.20.0` |
+| `--branch` | Repository branch, tag or full commit SHA | `main` | `v1.20.0` |
 | `--pdUrl` | Podman Desktop download URL | - | `https://...dmg` |
 | `--pdPath` | Existing PD binary path | - | `/Applications/Podman Desktop.app` |
 | `--podmanPath` | Existing Podman binary path | - | `/opt/podman/bin` |
@@ -368,12 +368,17 @@ podman run --rm -d --name e2e-runner-run \
 | `--extTests` | Run extension tests | `0` | `1` |
 | `--extRepo` | Extension repository | - | `podman-desktop-ai-lab` |
 | `--extFork` | Extension fork | - | `redhat-developer` |
-| `--extBranch` | Extension branch | - | `main` |
+| `--extBranch` | Extension branch, tag or full commit SHA | - | `main` |
 | `--envVars` | Environment variables | - | `VAR=val,VAR2=val2` |
 | `--secretFile` | Secrets file name | - | `secrets.txt` |
 | `--scriptPaths` | Custom scripts to run | - | `install_kind.sh` |
 | `--saveTraces` | Save Playwright traces | `1` | `0` |
 | `--cleanMachine` | Reset machine after tests | `1` | `0` |
+
+`--branch` and `--extBranch` accept a branch name, a tag, or a full commit
+SHA of the given fork. The checkout is shallow (depth 1, no tags fetched) and
+left in detached HEAD state, like `actions/checkout`. An empty value (the
+default for `--extBranch`) checks out the remote default branch instead.
 
 ### Windows (runner.ps1)
 

@@ -25,13 +25,22 @@ function Copy-Exists($source, $target) {
     }
 }
 
-# Clone repository and checkout specific branch
+# Clone repository and checkout the given ref (branch, tag or commit SHA).
+# The checkout is shallow (depth 1), like actions/checkout, to avoid
+# pulling the full history of repositories that are several GB in size.
 function Clone-Checkout($repo, $fork, $branch, $gitProviderUrl = "https://github.com") {
     # Guard against an empty, path-like or wildcard repository name: an empty
     # name would resolve to the whole working directory, and a wildcard such as
     # '*' would match unrelated entries in it; both would then be removed.
     if ([string]::IsNullOrWhiteSpace($repo) -or $repo -match '[\\/*?\[\]]' -or $repo -in @('.', '..')) {
         throw "Invalid repository name '$repo'"
+    }
+    # An empty branch means the remote default branch
+    if ([string]::IsNullOrWhiteSpace($branch)) {
+        write-host "No branch specified, using the remote default branch"
+        $ref = "HEAD"
+    } else {
+        $ref = $branch
     }
     cd $workingDir
     write-host "Working Dir: " $workingDir
@@ -73,24 +82,38 @@ function Clone-Checkout($repo, $fork, $branch, $gitProviderUrl = "https://github
         }
     }
     if (-not (Test-Path -LiteralPath $repoPath)) {
-        write-host "Checking out" $repositoryURL
-        git clone $repositoryURL $repoPath
+        write-host "Initializing $repoPath for $repositoryURL"
+        git init -q $repoPath
         if ($LASTEXITCODE -ne 0) {
-            throw "Failed to clone repository from $repositoryURL (exit code $LASTEXITCODE)"
+            throw "Failed to initialize $repoPath (exit code $LASTEXITCODE)"
+        }
+        git -C $repoPath remote add origin $repositoryURL
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to set origin to $repositoryURL in $repoPath (exit code $LASTEXITCODE)"
         }
     }
-    # Checkout correct branch
+    # Checkout the requested ref
     Set-Location -LiteralPath $repoPath
-    write-host "Fetch all refs"
-    git fetch --all
+    write-host "Fetching $ref from $repositoryURL (depth 1)"
+    git -c protocol.version=2 fetch --depth 1 --no-tags origin $ref
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to fetch refs for $repo (exit code $LASTEXITCODE)"
+        $message = "Failed to fetch '$ref' from $repositoryURL (exit code $LASTEXITCODE)"
+        # A shallow fetch only accepts full commit SHAs; abbreviated ones
+        # fail with a generic 'couldn't find remote ref', so add a hint.
+        if ($ref -cmatch '^[0-9a-fA-F]{7,39}$') {
+            $message += ". '$ref' looks like an abbreviated SHA; abbreviated SHAs are not supported by a shallow fetch, pass the full 40-character SHA"
+        }
+        throw $message
     }
-    write-host "checking out branch: $branch"
-    git checkout $branch
+    write-host "checking out ref: $ref"
+    # --force discards local edits to tracked files, e.g. the package.json
+    # change made by extension runs; untracked files such as node_modules
+    # are kept.
+    git checkout --force --detach FETCH_HEAD
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to checkout branch $branch in $repo (exit code $LASTEXITCODE)"
+        throw "Failed to checkout ref '$ref' in $repo (exit code $LASTEXITCODE)"
     }
+    write-host "Checked out $ref at $(git log -1 --format='%H (%s)')"
 }
 
 # Load environment variables from comma-separated string
