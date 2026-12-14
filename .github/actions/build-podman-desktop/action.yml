@@ -110,5 +110,15 @@ runs:
                 ${ENV_VARS_PARAM}
                 
         echo "Build container started. Tailing logs..."
-        
+
         podman logs -f pde2e-builder-run
+
+        # `podman logs -f` returns 0 regardless of the container outcome;
+        # wait for the container and fail the step when the build failed,
+        # so downstream steps never run against a missing binary.
+        exit_code=$(podman wait pde2e-builder-run)
+        podman rm pde2e-builder-run >/dev/null 2>&1 || true
+        if [ "$exit_code" -ne 0 ]; then
+          echo "::error::Podman Desktop build container failed with exit code $exit_code"
+          exit 1
+        fi
