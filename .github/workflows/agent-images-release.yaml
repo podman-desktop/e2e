@@ -1,0 +1,164 @@
+#
+# Copyright (C) 2026 Red Hat, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+name: agent images release
+
+# Builds agent-runner v<agent-runner-version>, then the evaluation-agent bundle
+# v<evaluation-agent-version> on that image, scans both and pushes them. Each
+# image's latest tag moves when its version is at least the current latest.
+
+on:
+  workflow_dispatch:
+    inputs:
+      agent-runner-version:
+        description: 'agent-runner version (e.g. 0.1.0)'
+        required: true
+        type: string
+      evaluation-agent-version:
+        description: 'evaluation-agent version (e.g. 0.2.0)'
+        required: true
+        type: string
+
+concurrency:
+  group: agent-images-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, scan & release agent images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      AGENT_RUNNER_VERSION: ${{ inputs.agent-runner-version }}
+      EVALUATION_AGENT_VERSION: ${{ inputs.evaluation-agent-version }}
+
+    steps:
+      - name: Validate release versions
+        shell: bash
+        run: |
+          for version in "$AGENT_RUNNER_VERSION" "$EVALUATION_AGENT_VERSION"; do
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+              echo "Invalid version: '$version'" >&2
+              exit 1
+            }
+          done
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set image names
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          {
+            echo "AGENT_RUNNER_REPO=ghcr.io/$owner/agent-runner"
+            echo "EVALUATION_AGENT_REPO=ghcr.io/$owner/evaluation-agent"
+          } >> "$GITHUB_ENV"
+
+      - name: Log in to ghcr.io
+        uses: redhat-actions/podman-login@4934294ad0449894bcd1e9f191899d7292469603 # v1
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if latest tags can be updated
+        id: check-latest
+        shell: bash
+        run: |
+          # check <repo> <new version> <output name>
+          check() {
+            local current higher
+            current=$(skopeo inspect "docker://$1:latest" 2>/dev/null \
+              | jq -r '.Labels["org.opencontainers.image.version"] // empty') || true
+            if [[ -z "$current" ]]; then
+              echo "$1: no existing latest tag found, will set latest"
+              echo "$3=true" >> "$GITHUB_OUTPUT"
+              return
+            fi
+            echo "$1: current latest version $current, new version $2"
+            higher=$(printf '%s\n%s' "$current" "$2" | sort -V | tail -n1)
+            if [[ "$higher" == "$2" ]]; then
+              echo "$1: new version is >= current latest, will update latest"
+              echo "$3=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::Skipping $1:latest: current latest ($current) is newer than $2"
+              echo "$3=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          check "$AGENT_RUNNER_REPO" "$AGENT_RUNNER_VERSION" agent-runner
+          check "$EVALUATION_AGENT_REPO" "$EVALUATION_AGENT_VERSION" evaluation-agent
+
+      - name: Run evaluation-agent unit tests
+        run: make -C evaluation-agent test
+
+      - name: Start podman socket
+        run: |
+          systemctl --user enable --now podman.socket || {
+            echo "::warning::systemd socket activation failed, using podman system service"
+            podman system service --time=0 &
+            sleep 1
+          }
+
+      # evaluation-agent is built on the agent-runner image built here
+      # (--pull=never), never on a published one.
+      - name: Build images
+        run: |
+          source="${{ github.server_url }}/${{ github.repository }}"
+          labels="--label org.opencontainers.image.source=$source --label org.opencontainers.image.revision=$GITHUB_SHA"
+          make -C agent-runner oci-build \
+            IMG="$AGENT_RUNNER_REPO:v$AGENT_RUNNER_VERSION" \
+            EXTRA_BUILD_ARGS="$labels --label org.opencontainers.image.version=$AGENT_RUNNER_VERSION"
+          make -C evaluation-agent oci-build \
+            IMG="$EVALUATION_AGENT_REPO:v$EVALUATION_AGENT_VERSION" \
+            AGENT_RUNNER_IMAGE="$AGENT_RUNNER_REPO:v$AGENT_RUNNER_VERSION" \
+            EXTRA_BUILD_ARGS="--pull=never $labels --label org.opencontainers.image.version=$EVALUATION_AGENT_VERSION"
+
+      - name: Scan agent-runner image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.AGENT_RUNNER_REPO }}:v${{ env.AGENT_RUNNER_VERSION }}
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+
+      - name: Scan evaluation-agent image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.EVALUATION_AGENT_REPO }}:v${{ env.EVALUATION_AGENT_VERSION }}
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+
+      - name: Push versioned images
+        run: |
+          podman push "$AGENT_RUNNER_REPO:v$AGENT_RUNNER_VERSION"
+          podman push "$EVALUATION_AGENT_REPO:v$EVALUATION_AGENT_VERSION"
+
+      - name: Push latest agent-runner image
+        if: steps.check-latest.outputs.agent-runner == 'true'
+        run: |
+          podman tag "$AGENT_RUNNER_REPO:v$AGENT_RUNNER_VERSION" "$AGENT_RUNNER_REPO:latest"
+          podman push "$AGENT_RUNNER_REPO:latest"
+
+      - name: Push latest evaluation-agent image
+        if: steps.check-latest.outputs.evaluation-agent == 'true'
+        run: |
+          podman tag "$EVALUATION_AGENT_REPO:v$EVALUATION_AGENT_VERSION" "$EVALUATION_AGENT_REPO:latest"
+          podman push "$EVALUATION_AGENT_REPO:latest"

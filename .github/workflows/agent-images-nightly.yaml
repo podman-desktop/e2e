@@ -1,0 +1,114 @@
+#
+# Copyright (C) 2026 Red Hat, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+name: agent images nightly
+
+# On every merge that changes them, pushes agent-runner and the evaluation-agent
+# bundle as <sha7> and nightly. The bundle is built on the agent-runner image
+# from the same run.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'agent-runner/**'
+      - 'evaluation-agent/**'
+      - '.skills/evaluate-e2e-results/**'
+      - '.github/workflows/agent-images-nightly.yaml'
+
+concurrency:
+  group: agent-images-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-push:
+    name: Build, scan & push agent images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set image names
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          {
+            echo "AGENT_RUNNER_REPO=ghcr.io/$owner/agent-runner"
+            echo "EVALUATION_AGENT_REPO=ghcr.io/$owner/evaluation-agent"
+            echo "SHORT_SHA=${GITHUB_SHA::7}"
+          } >> "$GITHUB_ENV"
+
+      - name: Log in to ghcr.io
+        uses: redhat-actions/podman-login@4934294ad0449894bcd1e9f191899d7292469603 # v1
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run evaluation-agent unit tests
+        run: make -C evaluation-agent test
+
+      - name: Start podman socket
+        run: |
+          systemctl --user enable --now podman.socket || {
+            echo "::warning::systemd socket activation failed, using podman system service"
+            podman system service --time=0 &
+            sleep 1
+          }
+
+      - name: Build images
+        run: |
+          source="${{ github.server_url }}/${{ github.repository }}"
+          labels="--label org.opencontainers.image.source=$source --label org.opencontainers.image.revision=$GITHUB_SHA"
+          make -C agent-runner oci-build \
+            IMG="$AGENT_RUNNER_REPO:$SHORT_SHA" EXTRA_BUILD_ARGS="$labels"
+          make -C evaluation-agent oci-build \
+            IMG="$EVALUATION_AGENT_REPO:$SHORT_SHA" \
+            AGENT_RUNNER_IMAGE="$AGENT_RUNNER_REPO:$SHORT_SHA" \
+            EXTRA_BUILD_ARGS="--pull=never $labels"
+
+      - name: Scan agent-runner image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.AGENT_RUNNER_REPO }}:${{ env.SHORT_SHA }}
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+
+      - name: Scan evaluation-agent image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.EVALUATION_AGENT_REPO }}:${{ env.SHORT_SHA }}
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+
+      - name: Push agent-runner image
+        run: |
+          podman push "$AGENT_RUNNER_REPO:$SHORT_SHA"
+          podman tag "$AGENT_RUNNER_REPO:$SHORT_SHA" "$AGENT_RUNNER_REPO:nightly"
+          podman push "$AGENT_RUNNER_REPO:nightly"
+
+      - name: Push evaluation-agent image
+        run: |
+          podman push "$EVALUATION_AGENT_REPO:$SHORT_SHA"
+          podman tag "$EVALUATION_AGENT_REPO:$SHORT_SHA" "$EVALUATION_AGENT_REPO:nightly"
+          podman push "$EVALUATION_AGENT_REPO:nightly"
