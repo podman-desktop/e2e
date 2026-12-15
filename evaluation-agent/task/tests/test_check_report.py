@@ -66,10 +66,23 @@ def describe(title, *specs):
 SAME_TITLE = results([file_suite(describe("one", spec("X", False)),
                                  describe("two", spec("X", False), spec("Y", False)),
                                  describe("three", spec("P", True)))])
+# The same, without other failures.
+SAME_TITLE_TWO = results([file_suite(describe("one", spec("X", False)),
+                                     describe("two", spec("X", False)))])
 # 21 failures, past the skill's 20-failure budget.
 MANY = results([file_suite(specs=[spec(f"T{i}", False) for i in range(21)])])
 ONE_FAILED = results([file_suite(specs=[spec("A fails", False), spec("B passes", True)])])
 SETUP_ERROR = results([], errors=[{"message": "globalSetup failed"}])
+
+
+FORMATTER = os.path.join(TASK_DIR, "..", "..", ".skills", "evaluate-e2e-results",
+                         "scripts", "slack_formatter.py")
+
+
+def format_digest(prepared):
+    out = subprocess.run([sys.executable, "-I", FORMATTER, "--split-chars", "3500"],
+                         input=json.dumps(prepared), capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)
 
 
 class Validate(unittest.TestCase):
@@ -157,10 +170,33 @@ class Prepare(unittest.TestCase):
         self.assertEqual(out["run_started"], "2026-12-15T10:00:00Z")
         self.assertNotIn("unanalysed", out)
 
-    def test_truncated_lists_failed_tests(self):
+    def test_truncated_lists_left_out_tests(self):
         out = check_report.prepare(report(MANY, [failure(f"T{i}") for i in range(20)], 1), MANY)
-        self.assertEqual(len(out["unanalysed"]), 21)
-        self.assertEqual(out["unanalysed"][20], {"test": "T20", "spec_file": "a.spec.ts", "line": 1})
+        self.assertEqual(out["unanalysed"],
+                         [{"test": "T20", "suite": "", "spec_file": "a.spec.ts", "line": 1}])
+
+    def test_truncated_same_title_keeps_left_out_one(self):
+        # One of two same-titled tests was analysed; the other keeps its name.
+        rep = report(SAME_TITLE_TWO, [failure("X", "one")], 1)
+        out = check_report.prepare(rep, SAME_TITLE_TWO)
+        self.assertEqual(out["unanalysed"],
+                         [{"test": "X", "suite": "two", "spec_file": "a.spec.ts", "line": 1}])
+        self.assertIn("X  ·  a.spec.ts:1", "\n".join(format_digest(out)["parts"]))
+
+    def test_truncated_same_title_differently_worded_suite(self):
+        rep = report(SAME_TITLE_TWO, [failure("X", " two ")], 1)
+        out = check_report.prepare(rep, SAME_TITLE_TWO)
+        self.assertEqual([e["suite"] for e in out["unanalysed"]], ["one"])
+
+    def test_truncated_same_title_unknown_suite_still_counts(self):
+        rep = report(SAME_TITLE_TWO, [failure("X", "renamed")], 1)
+        out = check_report.prepare(rep, SAME_TITLE_TWO)
+        self.assertEqual(len(out["unanalysed"]), 1)
+
+    def test_nested_describe_path(self):
+        res = results([file_suite({"title": "outer", "specs": [],
+                                   "suites": [describe("inner", spec("X", False))]})])
+        self.assertEqual(check_report.failed_tests(res)[0][0], "outer > inner")
 
 
 class Main(unittest.TestCase):

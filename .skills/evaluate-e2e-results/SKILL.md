@@ -351,7 +351,8 @@ keep reporting failures in test order.
 | `--max-bytes N` | `{"text": ...}`, the overview fitted to N bytes of JSON-encoded text | a size-capped Tekton result |
 
 A post-processing step may add `run_started` (ISO 8601) and `unanalysed`
-(`[{test, spec_file, line}]`, failed tests past the 20-failure budget) to the
+(`[{test, suite, spec_file, line}]`, failed tests past the 20-failure budget;
+`suite` tells apart same-titled tests in one file) to the
 JSON; the digest shows the start time and lists those tests without a verdict.
 
 ## Constraints
