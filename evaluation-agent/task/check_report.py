@@ -30,23 +30,38 @@ def spec_name(path):
     return slash(path).rsplit("/", 1)[-1]
 
 
-def failed_specs(results):
-    """One spec per failed test (a spec runs once per Playwright project), in
-    report order."""
+def describe_path(text):
+    """A describe path with its whitespace collapsed: the report's copy is
+    written by the model, which may not keep a trailing space."""
+    return " ".join(str(text or "").split())
+
+
+def failed_tests(results):
+    """(describe path, spec) for each failed test, in report order. A spec runs
+    once per Playwright project, so it can appear more than once. The path is
+    built as in the skill's Step 1: the outermost suite is the spec file and is
+    left out."""
     out = []
 
-    def walk(suites):
+    def walk(suites, path, depth):
         for suite in suites or []:
+            title = suite.get("title", "")
+            current = path if depth == 0 else (f"{path} > {title}" if path else title)
             for spec in suite.get("specs") or []:
                 if spec.get("ok", True):
                     continue
                 for test in spec.get("tests") or []:
                     if any(r.get("status") in FAILED_RESULTS for r in test.get("results") or []):
-                        out.append(spec)
-            walk(suite.get("suites"))
+                        out.append((current, spec))
+            walk(suite.get("suites"), current, depth + 1)
 
-    walk(results.get("suites"))
+    walk(results.get("suites"), "", 0)
     return out
+
+
+def failed_specs(results):
+    """One spec per failed test, in report order."""
+    return [spec for _, spec in failed_tests(results)]
 
 
 def validate(report, results):
@@ -118,7 +133,7 @@ def prepare(report, results):
     """The report as the formatter takes it. The schema needs every key, and the
     skill's convention is to omit unknown ones. From the results, which are
     ground truth: when the run started and, past the failure budget, the failed
-    tests, so the digest can still name the ones the skill never reached."""
+    tests the skill never reached, so the digest can still name them."""
     out = dict(report)
     if out.get("skipped_analysis") is None:
         out.pop("skipped_analysis", None)
@@ -134,10 +149,35 @@ def prepare(report, results):
     if started:
         out["run_started"] = started
     if out.get("truncated"):
-        specs = list({id(s): s for s in failed_specs(results)}.values())
-        out["unanalysed"] = [{"test": s.get("title"), "spec_file": slash(s.get("file")),
-                              "line": s.get("line")} for s in specs[:MAX_UNANALYSED]]
+        out["unanalysed"] = unanalysed(report, results)[:MAX_UNANALYSED]
     return out
+
+
+def unanalysed(report, results):
+    """The failed tests the report leaves out, in report order. Tests that share
+    a title and spec file name are told apart by describe path, so one the
+    skill never reached keeps its name even when another with the same title
+    was analysed."""
+    tests = list({id(spec): (path, spec) for path, spec in failed_tests(results)}.values())
+    by_key = defaultdict(list)
+    for path, spec in tests:
+        by_key[(spec.get("title"), spec_name(spec.get("file")))].append((path, spec))
+    named = defaultdict(set)
+    for f in report.get("failures") or []:
+        named[(f.get("test"), spec_name(f.get("spec_file")))].add(describe_path(f.get("suite")))
+
+    left_out = set()
+    for key, entries in by_key.items():
+        paths = named[key]
+        count = len(entries) - min(len(entries), len(paths))
+        # Leave out first the ones the report does not name by describe path;
+        # one it worded differently still counts as listed.
+        order = ([e for e in entries if describe_path(e[0]) not in paths]
+                 + [e for e in entries if describe_path(e[0]) in paths])
+        left_out.update(id(spec) for _, spec in order[:count])
+    return [{"test": spec.get("title"), "suite": path, "spec_file": slash(spec.get("file")),
+             "line": spec.get("line")}
+            for path, spec in tests if id(spec) in left_out]
 
 
 def main(argv):
