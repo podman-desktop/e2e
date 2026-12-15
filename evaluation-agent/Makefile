@@ -34,6 +34,11 @@ oci-build-all:
 		EXTRA_BUILD_ARGS="$(EXTRA_BUILD_ARGS)"
 	$(MAKE) oci-build EXTRA_BUILD_ARGS="--pull=never $(EXTRA_BUILD_ARGS)"
 
+# Unit tests for the report check (python3 3.10+, stdlib only)
+.PHONY: test
+test:
+	python3 -m unittest discover -s task/tests
+
 # Push the container image # requires user to be logged into a registry
 .PHONY: oci-push
 oci-push:

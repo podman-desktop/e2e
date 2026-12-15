@@ -9,7 +9,7 @@ metadata:
     dev.lifecycle.io/phase: testing
   annotations:
     # Isolated (step) workspaces are beta from 0.50, on with the default
-    # enable-api-fields: beta. Step onError is stable from 0.29.
+    # enable-api-fields: beta. Step onError and exitCode.path are stable.
     tekton.dev/pipelines.minVersion: "0.50.x"
     tekton.dev/categories: podman-desktop
     tekton.dev/tags: podman-desktop, testing, ai, agent
@@ -18,10 +18,11 @@ metadata:
 spec:
   description: >-
     Runs a headless Codex agent bundle (an image built FROM agent-runner),
-    optionally over a read-only input directory. The full JSON report goes to
-    the step log; a short summary, if the bundle produces one, goes to the
-    `summary` result. It fails before the agent starts unless the pod runs
-    as the agent-runner ServiceAccount with no API token, see README.md.
+    optionally over a read-only input directory. A separate step without the
+    key then checks the report and writes it, with whatever the bundle's
+    post.sh produces, to the output workspace; the full report also goes to
+    the log. It fails before the agent starts unless the pod runs as the
+    agent-runner ServiceAccount with no API token, see README.md.
 
   workspaces:
   - name: input
@@ -33,10 +34,10 @@ spec:
     optional: true
   - name: output
     description: >-
-      Optional per-run directory that receives the agent's outputs: report.json
-      and any file the bundle's post.sh writes to $OUTPUT_DIR. Only the publish
-      step mounts it, after the agent has exited; the agent can never write to
-      it. Leave it unbound when the summary result is enough.
+      Optional per-run directory for the outputs: report.json, when the agent
+      returned a JSON object, and whatever the bundle's post.sh writes to
+      $OUTPUT_DIR. The check step empties it first and is the only step that
+      mounts it; the agent can never write to it.
     optional: true
 
   params:
@@ -77,10 +78,6 @@ spec:
       key=value lines describing the run (version, platform, ...), exported as
       RUN_INFO for the bundle to report; agent-runner does not read them
     default: ''
-
-  results:
-  - name: summary
-    description: Bounded summary from the bundle post-check (at most 3072 bytes), or SKIP
 
   steps:
   # The ServiceAccount comes from the PipelineRun's taskRunSpecs, which a Task
@@ -124,22 +121,16 @@ spec:
         memory: "64Mi"
         cpu: "100m"
 
-  - name: run
+  # The model only. The agent is advisory: a failure is recorded as the step's
+  # exit code and never fails the PipelineRun.
+  - name: agent
     image: $(params.image)
     imagePullPolicy: Always
-    # The agent is advisory: a failure is recorded as the step's exit code and
-    # never fails the PipelineRun. The entrypoint writes summary SKIP before
-    # anything can fail, so `when` expressions on the result keep working.
     onError: continue
     env:
     # Tekton writes registry credentials into HOME; the image rootfs is read-only.
     - name: HOME
       value: /tekton/home
-    - name: CODEX_API_KEY
-      valueFrom:
-        secretKeyRef:
-          name: $(params.api-key-secret)
-          key: $(params.api-key-secret-key)
     # The script sets INPUT_DIR only when the input workspace is bound.
     - name: INPUT_BOUND
       value: $(workspaces.input.bound)
@@ -153,14 +144,15 @@ spec:
       value: $(params.agent-reasoning-effort)
     - name: AGENT_TIMEOUT
       value: $(params.agent-timeout)
-    - name: AGENT_SUMMARY_OUT
-      value: $(results.summary.path)
-    - name: PIPELINE_NAME
-      value: $(params.pipeline-name)
-    - name: ARTIFACTS_URL
-      value: $(params.artifacts-url)
-    - name: RUN_INFO
-      value: $(params.run-info)
+    - name: AGENT_REPORT
+      value: /var/lib/agent-report/report.json
+    # Last: Kubernetes expands $(VAR) only to variables declared earlier, so a
+    # param value holding $(CODEX_API_KEY) cannot pull the key in.
+    - name: CODEX_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: $(params.api-key-secret)
+          key: $(params.api-key-secret-key)
     # Compatible with restricted-v2: no fixed UID, the SCC assigns one.
     securityContext:
       runAsNonRoot: true
@@ -175,17 +167,16 @@ spec:
       mountPath: /tmp
     - name: agent-state
       mountPath: /var/lib/agent-runner
+    - name: agent-report
+      mountPath: /var/lib/agent-report
     script: |
       #!/usr/bin/env bash
       set -u
       if [[ "$INPUT_BOUND" == "true" ]]; then
         export INPUT_DIR="$INPUT_ROOT/$INPUT_PATH"
       fi
-      # Outputs stay in the pod until the publish step copies them.
-      export OUTPUT_DIR=/var/lib/agent-runner/out
-      mkdir -p "$OUTPUT_DIR"
-      # exec: Tekton's TERM reaches the entrypoint, which stops the agent.
-      exec /usr/local/bin/agent-runner
+      # exec: Tekton's TERM reaches timeout, which stops the agent.
+      exec /usr/local/bin/agent-runner run
     resources:
       requests:
         memory: "256Mi"
@@ -194,23 +185,36 @@ spec:
         memory: "1Gi"
         cpu: "1"
 
-  # Copies the outputs to the output workspace. A separate step: the agent's
-  # container has exited, with any process the agent left behind, and only this
-  # step mounts the workspace (an isolated workspace). Plain files only, at
-  # most 1 MiB each, so the agent cannot plant a link or fill the volume.
-  - name: publish
+  # Checks the report and writes the outputs. A separate container: anything
+  # the agent started has ended with its container, this step has no key, and
+  # it is the only one that mounts the output workspace (isolated workspace).
+  # Its /tmp and HOME are its own, so nothing the agent left there is read.
+  - name: check
     image: $(params.image)
     onError: continue
     workspaces:
     - name: output
     env:
-    # Tekton writes registry credentials into HOME; the image rootfs is read-only.
     - name: HOME
-      value: /tekton/home
+      value: /tmp
+    - name: INPUT_BOUND
+      value: $(workspaces.input.bound)
+    - name: INPUT_ROOT
+      value: $(workspaces.input.path)
+    - name: INPUT_PATH
+      value: $(params.input-path)
     - name: OUTPUT_BOUND
       value: $(workspaces.output.bound)
     - name: OUTPUT_PATH
       value: $(workspaces.output.path)
+    - name: AGENT_REPORT
+      value: /var/lib/agent-report/report.json
+    - name: PIPELINE_NAME
+      value: $(params.pipeline-name)
+    - name: ARTIFACTS_URL
+      value: $(params.artifacts-url)
+    - name: RUN_INFO
+      value: $(params.run-info)
     securityContext:
       runAsNonRoot: true
       readOnlyRootFilesystem: true
@@ -220,30 +224,44 @@ spec:
       seccompProfile:
         type: RuntimeDefault
     volumeMounts:
-    - name: agent-state
-      mountPath: /var/lib/agent-runner
+    - name: check-tmp
+      mountPath: /tmp
+    - name: agent-report
+      mountPath: /var/lib/agent-report
+      readOnly: true
     script: |
       #!/usr/bin/env bash
       set -u
-      src=/var/lib/agent-runner/out
-      [[ "$OUTPUT_BOUND" == "true" ]] || exit 0
-      [[ -d "$src" && ! -L "$src" ]] || { echo "no outputs to publish"; exit 0; }
-      # -links 1: a hard link could pass off another file of the volume as output.
-      find "$src" -maxdepth 1 -type f -links 1 -size -1025k -print0 \
-        | xargs -0 -r cp -t "$OUTPUT_PATH" --
-      ls -l "$OUTPUT_PATH"
+      if [[ "$INPUT_BOUND" == "true" ]]; then
+        export INPUT_DIR="$INPUT_ROOT/$INPUT_PATH"
+      fi
+      if [[ "$OUTPUT_BOUND" == "true" ]]; then
+        export OUTPUT_DIR="$OUTPUT_PATH"
+      fi
+      AGENT_EXIT_CODE="$(cat '$(steps.step-agent.exitCode.path)' 2>/dev/null)" \
+        || AGENT_EXIT_CODE=unknown
+      export AGENT_EXIT_CODE
+      exec /usr/local/bin/agent-runner check
     resources:
       requests:
-        memory: "16Mi"
-        cpu: "10m"
-      limits:
         memory: "64Mi"
-        cpu: "100m"
+        cpu: "50m"
+      limits:
+        memory: "256Mi"
+        cpu: "500m"
 
   volumes:
   - name: tmp
     emptyDir:
       sizeLimit: 1Gi
+  # Codex home, cache and working directory: the agent step only.
   - name: agent-state
+    emptyDir:
+      sizeLimit: 256Mi
+  # report.json, from the agent step to the check step.
+  - name: agent-report
+    emptyDir:
+      sizeLimit: 64Mi
+  - name: check-tmp
     emptyDir:
       sizeLimit: 256Mi

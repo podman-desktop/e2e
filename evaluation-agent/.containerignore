@@ -2,5 +2,6 @@
 *
 !.skills/evaluate-e2e-results
 !evaluation-agent/task
-__pycache__/
-*.pyc
+evaluation-agent/task/tests
+**/__pycache__
+**/*.pyc

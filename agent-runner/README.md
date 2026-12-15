@@ -24,7 +24,7 @@ hardening or Tekton YAML to review.
 |---|---|---|
 | `/opt/agent/task/prompt.md` | yes | The request. `{{INPUT_DIR}}` is replaced with the input path; a prompt that uses it needs an input. Name the skill explicitly (`$skill-name`). |
 | `/opt/agent/task/output.schema.json` | yes | JSON schema the final answer must match (`codex exec --output-schema`). |
-| `/opt/agent/task/post.sh` | no | Bundle-specific checks; must be executable (a non-executable file fails with exit 2). Run as `post.sh <report.json> [<input-dir>]` (the input dir only when there is one). Non-zero fails the run. May write a short summary to `$AGENT_SUMMARY_FILE`, and, when `OUTPUT_DIR` is set, larger outputs to it (plain files of at most 1 MiB each). It does not inherit the API key. |
+| `/opt/agent/task/post.sh` | no | Bundle-specific checks; must be executable (a non-executable file fails with exit 2). Run as `post.sh <report.json> [<input-dir>]` (the input dir only when there is one) in the check step, without the API key. Non-zero fails the check. When `OUTPUT_DIR` is set it may write its outputs there; write the one a consumer acts on last, so a failed check leaves none. |
 | `/etc/codex/skills/<name>/` | no | Skills, in Codex's admin skill location (root-owned, read-only). |
 
 Runtime environment:
@@ -37,23 +37,32 @@ Runtime environment:
 | `AGENT_REASONING_EFFORT` | `high` | Model reasoning effort: `none`, `minimal`, `low`, `medium`, `high` or `xhigh`. Higher costs more tokens and time. |
 | `AGENT_TIMEOUT` | `12m` | Hard wall-clock limit for the agent (GNU `timeout` syntax). |
 | `AGENT_POST_TIMEOUT` | `1m` | Hard wall-clock limit for `post.sh`. Keep `AGENT_TIMEOUT` + `AGENT_POST_TIMEOUT` plus the image pull below the pipelineTask timeout (15m in the examples): a TaskRun killed by that timeout fails despite `onError: continue`. |
-| `AGENT_SUMMARY_OUT` | — | Where to copy the post-check summary (the Tekton result). `SKIP` unless the run fully succeeds. |
-| `AGENT_SUMMARY_MAX_BYTES` | `3072` | Upper bound on the summary as Tekton stores it, JSON-encoded (`<`, `>` and `&` take 6 bytes each), under Tekton's 4096-byte result limit. |
-| `OUTPUT_DIR` | — | Optional writable directory that also receives `report.json` and whatever `post.sh` writes there. The Tekton Task sets it to a pod-local directory and copies it to the `output` workspace after the agent exits. |
+| `AGENT_REPORT` | `$AGENT_STATE_DIR/report.json` | Where `run` writes the agent's answer and `check` reads it. |
+| `OUTPUT_DIR` | — | Optional writable directory for the outputs. `check` empties it, then writes `report.json` and runs `post.sh`, which may add its own files. |
+| `AGENT_EXIT_CODE` | — (`check` only) | The agent's exit code. `check` stops unless it is `0`. |
 | `PIPELINE_NAME`, `ARTIFACTS_URL` | — | Run metadata for bundles that link back to the run. |
 | `RUN_INFO` | — | Free-form `key=value` lines describing the run, for the bundle to report. agent-runner does not read them. |
 
-Flow: validate the configuration (an `INPUT_DIR`, when set, must be readable)
-→ create a fresh Codex home for this run →
-`codex exec --ephemeral --output-schema … -o report.json` under `timeout` → check
-the answer is a JSON object → print it to the log → run `post.sh` → publish the
-summary.
+The entrypoint has two parts, and the Tekton Task runs each in its own step:
+
+- **`agent-runner run`**, the model: validate the configuration (an
+  `INPUT_DIR`, when set, must be readable) → create a fresh Codex home →
+  `exec timeout … codex exec --ephemeral --output-schema … -o $AGENT_REPORT`.
+- **`agent-runner check`**, no model and no key: empty `OUTPUT_DIR` → stop
+  unless the agent exited 0 → require a regular file of at most 1 MiB holding a
+  JSON object → print it to the log and write it, re-serialized, to
+  `OUTPUT_DIR/report.json` → run `post.sh` under its own timeout, in a fresh
+  `HOME` and working directory.
+
+With no argument (a local `podman run`) it runs both, one after the other, in
+one container. That mode has no boundary between the agent and the check: a
+process the agent leaves behind is still there while the check runs.
 
 Exit codes: `2` bad configuration, `124` timeout, any other non-zero is an agent
-or post-check failure. Every failure leaves summary `SKIP`. In Tekton the
-`run-agent` step has `onError: continue`: the exit code is recorded on the step
-and the TaskRun still succeeds, so the advisory agent never fails the
-PipelineRun. The one exception is a wrong pod identity, which
+or post-check failure. A failure leaves nothing in `OUTPUT_DIR` for a consumer
+to act on. In Tekton both steps have `onError: continue`: the exit code is
+recorded on the step and the TaskRun still succeeds, so the advisory agent
+never fails the PipelineRun. The one exception is a wrong pod identity, which
 [`verify-identity`](#running-in-openshift-pipelines) treats as a configuration
 error.
 
@@ -118,8 +127,8 @@ The `input` workspace is optional. A job that needs no input data leaves it
 unbound, along with `input-path` and the `when` expression, and the agent then
 has no PVC mounted at all.
 
-The `output` workspace is optional too. Bind it to a per-run directory when the
-bundle writes outputs that don't fit the 3072-byte `summary` result:
+The `output` workspace is optional too. Bind it to a per-run directory when a
+later task consumes the outputs, e.g. a Slack task that posts a digest:
 
 ```yaml
   - name: output
@@ -127,10 +136,13 @@ bundle writes outputs that don't fit the 3072-byte `summary` result:
     subPath: $(tasks.correlate.results.workspace-resources-path)/evaluation
 ```
 
-The agent never sees it. The agent's container writes to a pod-local
-`OUTPUT_DIR`; after it exits, a separate `publish` step, the only one that
-mounts the workspace, copies the plain files of at most 1 MiB each. Symlinks,
-hard links, directories and larger files stay behind.
+The Task has no results: the outputs are files in this workspace, and their
+presence is the signal. The agent never sees the workspace. It runs in the
+`agent` step and passes only its answer to the `check` step, through a
+pod-local volume. `check` runs in a new container, without the key, with its
+own `/tmp` and `HOME`. Anything the agent started has ended with its
+container, so only bundle code writes the outputs, and only after the report
+passed its checks.
 
 The task runs under its own ServiceAccount, which the namespace that runs the
 pipeline creates. It holds no RoleBindings and mounts no token, so a
@@ -180,17 +192,18 @@ bash -c 'for a in "get secrets" "create pods" "create pods/exec" "get pods/log" 
 
 The Task reads one Secret: the required `api-key-secret` param names it and
 `api-key-secret-key` names the key that holds the OpenAI key, so an existing
-Secret can be used as it is. Use a **dedicated OpenAI project key with a spend
-limit**, used only by CI agents, so that a leaked key costs at most that limit
-and can be rotated without touching anything else:
+Secret can be used as it is. Use a **dedicated OpenAI project key with an
+enforced spend limit** (a hard limit that blocks requests, not only an alert),
+used only by CI agents, so that a leaked key costs about that limit (usage can
+overshoot it a little while enforcement catches up) and can be rotated without
+touching anything else:
 
 ```bash
 oc create secret generic codex-api-key --from-literal=api-key="$OPENAI_PROJECT_KEY"
 ```
 
 Don't give the agent pod any other credential. Reporting (Slack, etc.) runs in
-a separate Task that gets the bounded `summary` result or the `output`
-workspace, not the model key.
+a separate Task that reads the `output` workspace and never gets the model key.
 
 One exception is outside the Task's control: Tekton copies docker-type secrets
 linked to the ServiceAccount into `/tekton/creds-secrets` and the step's `HOME`
@@ -216,6 +229,7 @@ it tries, and the only credential it is given is spend-capped (see
 | The image and its policy | Non-root, `readOnlyRootFilesystem`, root-owned `/etc/codex`, no privilege escalation, all capabilities dropped, `seccompProfile: RuntimeDefault` |
 | The model API key | Excluded from every command the model runs; dedicated project key with a spend limit |
 | Other services (Slack, ...) | Their credentials live only in separate Tasks |
+| Outputs (what reaches Slack, etc.) | Written only by the `check` step, a new container without the key and the only one that mounts the `output` workspace, after `post.sh` accepts the report |
 | Pipeline result | Hard timeouts; `onError: continue` keeps the advisory agent from failing the run |
 
 ### Codex policy (`codex/`)
@@ -276,8 +290,13 @@ make tkn-push                           # run-agent Task bundle
 The same restrictions as the cluster pod:
 
 ```bash
+mkdir -p out
 podman run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/agent-runner \
   --user 1000770000:0 --cap-drop ALL --security-opt no-new-privileges \
   -e CODEX_API_KEY -e INPUT_DIR=/in -v ./results:/in:ro,Z \
+  -e OUTPUT_DIR=/out -v ./out:/out:Z \
   ghcr.io/podman-desktop/evaluation-agent:v0.2.0
 ```
+
+This runs `run` and then `check` in one container (see the flow above), so it
+lacks the container boundary of the Tekton Task.
