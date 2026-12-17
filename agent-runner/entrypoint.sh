@@ -18,10 +18,13 @@ log() { printf '%s\n' "$*" >&2; }
 die() { log "ERROR: $2"; exit "$1"; }
 # GNU timeout treats 0 as "no limit", so require a non-zero duration.
 is_duration() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?[smhd]?$ && "$1" =~ [1-9] ]]; }
+# run and check change directory, so every path is made absolute first: a
+# relative one would name another place, or nothing, after the cd.
+absolute() { if [[ "$1" == /* ]]; then printf '%s' "$1"; else printf '%s/%s' "$PWD" "$1"; fi; }
 
-task_dir="${AGENT_TASK_DIR:-/opt/agent/task}"
-state_root="${AGENT_STATE_DIR:-/var/lib/agent-runner}"
-report="${AGENT_REPORT:-$state_root/report.json}"
+task_dir="$(absolute "${AGENT_TASK_DIR:-/opt/agent/task}")"
+state_root="$(absolute "${AGENT_STATE_DIR:-/var/lib/agent-runner}")"
+report="$(absolute "${AGENT_REPORT:-$state_root/report.json}")"
 max_report_bytes=$((1024 * 1024))
 # The one entry the runner owns in $OUTPUT_DIR. It replaces it whole and touches
 # nothing else there, whatever the workspace is bound to.
@@ -86,17 +89,19 @@ check() {
 
   # Only bundle code runs here; it never needs the model credential.
   unset CODEX_API_KEY
+  # Before any other check: nothing from an earlier attempt may pass for this
+  # run's output, whichever way this run fails.
+  if [[ -n "${OUTPUT_DIR:-}" ]]; then
+    [[ -d "$OUTPUT_DIR" && -w "$OUTPUT_DIR" ]] \
+      || die 2 "OUTPUT_DIR must name a writable directory: '$OUTPUT_DIR'"
+    OUTPUT_DIR="$(absolute "$OUTPUT_DIR")"
+    rm -rf -- "${OUTPUT_DIR:?}/$out_name" "${OUTPUT_DIR:?}/.$out_name.tmp"
+  fi
   is_duration "$post_timeout" || die 2 "AGENT_POST_TIMEOUT must be a positive duration, e.g. 1m"
   # A post-check that can't run must not be skipped silently.
   [[ ! -e "$task_dir/post.sh" || -x "$task_dir/post.sh" ]] \
     || die 2 "bundle has $task_dir/post.sh but it is not executable"
   resolve_input
-  if [[ -n "${OUTPUT_DIR:-}" ]]; then
-    [[ -d "$OUTPUT_DIR" && -w "$OUTPUT_DIR" ]] \
-      || die 2 "OUTPUT_DIR must name a writable directory: '$OUTPUT_DIR'"
-    # Nothing from an earlier attempt may pass for this run's output.
-    rm -rf -- "${OUTPUT_DIR:?}/$out_name" "${OUTPUT_DIR:?}/.$out_name.tmp"
-  fi
   # A fresh HOME and working directory: the agent may have written to the ones
   # it had (jq, for one, loads ~/.jq). The outputs are staged here and published
   # only once every check has passed.
