@@ -9,8 +9,8 @@
 #                       and only then publishes report.json and post.sh's files
 #                       in $OUTPUT_DIR/agent-runner
 #   agent-runner        both, one after the other (local runs)
-# In Tekton, run and check are separate steps: nothing the agent starts outlives
-# its container, and only check writes outputs.
+# In Tekton, run and check are separate steps: check has no key, is the only
+# one that mounts the outputs, and checks its own copy of the report.
 # Exit codes: 2 bad configuration, 124 timeout, other non-zero failure.
 set -euo pipefail
 
@@ -85,7 +85,7 @@ run() {
 }
 
 check() {
-  local post_timeout="${AGENT_POST_TIMEOUT:-1m}" work stage rc=0 size
+  local post_timeout="${AGENT_POST_TIMEOUT:-1m}" work stage copy rc=0
 
   # Only bundle code runs here; it never needs the model credential.
   unset CODEX_API_KEY
@@ -112,21 +112,43 @@ check() {
   cd "$work"
 
   # The exit code only saves a pointless check; the report is checked anyway.
+  # Not a number means the Task could not read it: a configuration error.
   case "${AGENT_EXIT_CODE:-}" in
     0) ;;
     124) die 124 "agent timed out" ;;
-    "") die 2 "AGENT_EXIT_CODE is required" ;;
+    "" | *[!0-9]*) die 2 "could not read the agent's exit code (AGENT_EXIT_CODE='${AGENT_EXIT_CODE:-}')" ;;
     *) die 1 "agent exited with code $AGENT_EXIT_CODE" ;;
   esac
-  # The report comes from the agent: a regular file, not a link, of bounded size.
-  [[ -f "$report" && ! -L "$report" ]] || die 1 "agent wrote no report at $report"
-  size="$(stat -c %s -- "$report")"
-  (( size <= max_report_bytes )) || die 1 "report is $size bytes, over $max_report_bytes"
+  # The agent can still be running here: it can write its step's completion
+  # files in /tekton/run and start this step early. So its report is read once,
+  # into a private copy that every check below uses: not through a link, not
+  # from a FIFO, at most max_report_bytes.
+  copy="$work/report.json"
+  python3 -I - "$report" "$copy" "$max_report_bytes" <<'PY' || exit 1
+import errno, os, stat, sys
+
+src, dst, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except FileNotFoundError:
+    sys.exit(f"ERROR: agent wrote no report at {src}")
+except OSError as e:
+    sys.exit("ERROR: report is a link" if e.errno == errno.ELOOP
+             else f"ERROR: cannot open the report: {e.strerror}")
+with os.fdopen(fd, "rb") as f:
+    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        sys.exit("ERROR: report is not a regular file")
+    data = f.read(limit + 1)
+if len(data) > limit:
+    sys.exit(f"ERROR: report is over {limit} bytes")
+with open(dst, "wb") as f:
+    f.write(data)
+PY
   # Exactly one value, an object: jq -e alone judges only the last of several.
-  jq -se 'length == 1 and (.[0] | type == "object")' "$report" >/dev/null 2>&1 \
-    || die 1 "agent did not return one JSON object; first bytes: $(head -c 300 -- "$report")"
-  # Re-serialized: everything below reads this copy, never the agent's file.
-  jq . "$report" >"$stage/report.json"
+  jq -se 'length == 1 and (.[0] | type == "object")' "$copy" >/dev/null 2>&1 \
+    || die 1 "agent did not return one JSON object; first bytes: $(head -c 300 -- "$copy")"
+  # Re-serialized from the same copy: what is published is what was checked.
+  jq . "$copy" >"$stage/report.json"
 
   # The full report always goes to the log.
   cat "$stage/report.json"
