@@ -38,7 +38,7 @@ Runtime environment:
 | `AGENT_TIMEOUT` | `12m` | Hard wall-clock limit for the agent (GNU `timeout` syntax). |
 | `AGENT_POST_TIMEOUT` | `1m` | Hard wall-clock limit for `post.sh`. Keep `AGENT_TIMEOUT` + `AGENT_POST_TIMEOUT` plus the image pull below the pipelineTask timeout (15m in the examples): a TaskRun killed by that timeout fails despite `onError: continue`. |
 | `AGENT_REPORT` | `$AGENT_STATE_DIR/report.json` | Where `run` writes the agent's answer and `check` reads it. |
-| `OUTPUT_DIR` | — | Optional writable directory for the outputs. `check` empties it, then writes `report.json` and runs `post.sh`, which may add its own files. |
+| `OUTPUT_DIR` | — | Optional writable directory for the outputs. `check` owns only `OUTPUT_DIR/agent-runner/`: it removes it first and, once every check has passed, publishes `report.json` and the files `post.sh` wrote there. Nothing else in `OUTPUT_DIR` is touched. |
 | `AGENT_EXIT_CODE` | — (`check` only) | The agent's exit code. `check` stops unless it is `0`. |
 | `PIPELINE_NAME`, `ARTIFACTS_URL` | — | Run metadata for bundles that link back to the run. |
 | `RUN_INFO` | — | Free-form `key=value` lines describing the run, for the bundle to report. agent-runner does not read them. |
@@ -48,19 +48,21 @@ The entrypoint has two parts, and the Tekton Task runs each in its own step:
 - **`agent-runner run`**, the model: validate the configuration (an
   `INPUT_DIR`, when set, must be readable) → create a fresh Codex home →
   `exec timeout … codex exec --ephemeral --output-schema … -o $AGENT_REPORT`.
-- **`agent-runner check`**, no model and no key: empty `OUTPUT_DIR` → stop
-  unless the agent exited 0 → require a regular file of at most 1 MiB holding a
-  JSON object → print it to the log and write it, re-serialized, to
-  `OUTPUT_DIR/report.json` → run `post.sh` under its own timeout, in a fresh
-  `HOME` and working directory.
+- **`agent-runner check`**, no model and no key: remove
+  `OUTPUT_DIR/agent-runner` → stop unless the agent exited 0 → require a
+  regular file of at most 1 MiB holding exactly one JSON object → print it to
+  the log and stage it, re-serialized, as `report.json` in a private directory
+  → run `post.sh` under its own timeout, in a fresh `HOME` and working
+  directory, with `OUTPUT_DIR` set to that private directory → publish the
+  directory as `OUTPUT_DIR/agent-runner` in one rename.
 
 With no argument (a local `podman run`) it runs both, one after the other, in
 one container. That mode has no boundary between the agent and the check: a
 process the agent leaves behind is still there while the check runs.
 
 Exit codes: `2` bad configuration, `124` timeout, any other non-zero is an agent
-or post-check failure. A failure leaves nothing in `OUTPUT_DIR` for a consumer
-to act on. In Tekton both steps have `onError: continue`: the exit code is
+or post-check failure. A failure leaves no `OUTPUT_DIR/agent-runner` for a
+consumer to act on, and a success publishes all of its files at once. In Tekton both steps have `onError: continue`: the exit code is
 recorded on the step and the TaskRun still succeeds, so the advisory agent
 never fails the PipelineRun. The one exception is a wrong pod identity, which
 [`verify-identity`](#running-in-openshift-pipelines) treats as a configuration
@@ -136,8 +138,8 @@ later task consumes the outputs, e.g. a Slack task that posts a digest:
     subPath: $(tasks.correlate.results.workspace-resources-path)/evaluation
 ```
 
-The Task has no results: the outputs are files in this workspace, and their
-presence is the signal. The agent never sees the workspace. It runs in the
+The Task has no results: the outputs are files in this workspace's
+`agent-runner/` directory, and their presence is the signal. The agent never sees the workspace. It runs in the
 `agent` step and passes only its answer to the `check` step, through a
 pod-local volume. `check` runs in a new container, without the key, with its
 own `/tmp` and `HOME`. Anything the agent started has ended with its
@@ -299,4 +301,5 @@ podman run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/agent-runner \
 ```
 
 This runs `run` and then `check` in one container (see the flow above), so it
-lacks the container boundary of the Tekton Task.
+lacks the container boundary of the Tekton Task. The outputs land in
+`out/agent-runner/`.

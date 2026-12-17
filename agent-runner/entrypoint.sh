@@ -6,7 +6,8 @@
 #
 #   agent-runner run    the model only; its answer goes to $AGENT_REPORT
 #   agent-runner check  no model and no key: checks $AGENT_REPORT, runs post.sh,
-#                       and writes report.json (and post.sh's files) to $OUTPUT_DIR
+#                       and only then publishes report.json and post.sh's files
+#                       in $OUTPUT_DIR/agent-runner
 #   agent-runner        both, one after the other (local runs)
 # In Tekton, run and check are separate steps: nothing the agent starts outlives
 # its container, and only check writes outputs.
@@ -22,6 +23,9 @@ task_dir="${AGENT_TASK_DIR:-/opt/agent/task}"
 state_root="${AGENT_STATE_DIR:-/var/lib/agent-runner}"
 report="${AGENT_REPORT:-$state_root/report.json}"
 max_report_bytes=$((1024 * 1024))
+# The one entry the runner owns in $OUTPUT_DIR. It replaces it whole and touches
+# nothing else there, whatever the workspace is bound to.
+out_name=agent-runner
 
 # INPUT_DIR is optional: a job without input data runs with nothing mounted.
 resolve_input() {
@@ -78,7 +82,7 @@ run() {
 }
 
 check() {
-  local post_timeout="${AGENT_POST_TIMEOUT:-1m}" work rc=0 size
+  local post_timeout="${AGENT_POST_TIMEOUT:-1m}" work stage rc=0 size
 
   # Only bundle code runs here; it never needs the model credential.
   unset CODEX_API_KEY
@@ -91,11 +95,14 @@ check() {
     [[ -d "$OUTPUT_DIR" && -w "$OUTPUT_DIR" ]] \
       || die 2 "OUTPUT_DIR must name a writable directory: '$OUTPUT_DIR'"
     # Nothing from an earlier attempt may pass for this run's output.
-    find "$OUTPUT_DIR" -mindepth 1 -delete
+    rm -rf -- "${OUTPUT_DIR:?}/$out_name" "${OUTPUT_DIR:?}/.$out_name.tmp"
   fi
   # A fresh HOME and working directory: the agent may have written to the ones
-  # it had (jq, for one, loads ~/.jq).
+  # it had (jq, for one, loads ~/.jq). The outputs are staged here and published
+  # only once every check has passed.
   work="$(mktemp -d)"
+  stage="$work/out"
+  mkdir "$stage"
   export HOME="$work"
   cd "$work"
 
@@ -110,22 +117,33 @@ check() {
   [[ -f "$report" && ! -L "$report" ]] || die 1 "agent wrote no report at $report"
   size="$(stat -c %s -- "$report")"
   (( size <= max_report_bytes )) || die 1 "report is $size bytes, over $max_report_bytes"
-  jq -e 'type == "object"' "$report" >/dev/null 2>&1 \
-    || die 1 "agent did not return a JSON object; first bytes: $(head -c 300 -- "$report")"
+  # Exactly one value, an object: jq -e alone judges only the last of several.
+  jq -se 'length == 1 and (.[0] | type == "object")' "$report" >/dev/null 2>&1 \
+    || die 1 "agent did not return one JSON object; first bytes: $(head -c 300 -- "$report")"
   # Re-serialized: everything below reads this copy, never the agent's file.
-  jq . "$report" >"$work/report.json"
+  jq . "$report" >"$stage/report.json"
 
   # The full report always goes to the log.
-  cat "$work/report.json"
-  [[ -z "${OUTPUT_DIR:-}" ]] || cp -- "$work/report.json" "$OUTPUT_DIR/report.json"
+  cat "$stage/report.json"
 
-  [[ -e "$task_dir/post.sh" ]] || return 0
-  # Its own deadline keeps a hung check inside the pipelineTask timeout.
-  timeout --signal=TERM --kill-after=5s "$post_timeout" \
-    "$task_dir/post.sh" "$work/report.json" ${INPUT_DIR:+"$INPUT_DIR"} || rc=$?
-  (( rc != 124 )) || die 124 "post-check timed out after $post_timeout"
-  (( rc == 0 )) || die 1 "post-check failed (exit $rc)"
+  if [[ -e "$task_dir/post.sh" ]]; then
+    # Its own deadline keeps a hung check inside the pipelineTask timeout. It
+    # writes its files to the staging directory, not to the workspace.
+    OUTPUT_DIR="$stage" timeout --signal=TERM --kill-after=5s "$post_timeout" \
+      "$task_dir/post.sh" "$stage/report.json" ${INPUT_DIR:+"$INPUT_DIR"} || rc=$?
+    (( rc != 124 )) || die 124 "post-check timed out after $post_timeout"
+    (( rc == 0 )) || die 1 "post-check failed (exit $rc)"
+  fi
+  publish "$stage"
   log "agent-runner: report checked"
+}
+
+# Publishes the staged outputs as $OUTPUT_DIR/agent-runner in one rename, so a
+# consumer sees all of them or none.
+publish() {
+  [[ -n "${OUTPUT_DIR:-}" ]] || return 0
+  cp -R -- "$1" "$OUTPUT_DIR/.$out_name.tmp"
+  mv -T -- "$OUTPUT_DIR/.$out_name.tmp" "$OUTPUT_DIR/$out_name"
 }
 
 case "${1:-}" in
