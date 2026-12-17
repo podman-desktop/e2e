@@ -150,12 +150,14 @@ make oci-build-all PLATFORM=linux/arm64 \
 
 mkdir -p out
 podman run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/agent-runner \
-  --user 1000770000:0 --cap-drop ALL --security-opt no-new-privileges \
+  --userns=keep-id --cap-drop ALL --security-opt no-new-privileges \
   -e CODEX_API_KEY -e INPUT_DIR=/in -e OUTPUT_DIR=/out \
   -v ./results/podman-desktop:/in:ro,Z -v ./out:/out:Z localhost/evaluation-agent:dev
 ```
 
 When the report passed its checks, `out/agent-runner/` holds `report.json` and
 `digest.json`; otherwise there is no `out/agent-runner/`. `make test` runs the unit tests of the report check.
+`--userns=keep-id` is for rootless Podman; see the agent-runner README's
+"Local run" for rootful Podman.
 
 Release: `make oci-build oci-push tkn-push VERSION=x.y.z` (amd64 by default).
