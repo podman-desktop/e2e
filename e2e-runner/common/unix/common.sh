@@ -18,6 +18,24 @@ add_to_path() {
     fi
 }
 
+# Resolve the full Node.js version (e.g. v24.21.0) from the major in the repository's .nvmrc
+# shortcut: reads from raw.githubusercontent.com only, so a custom --gitProviderUrl is not honored
+resolve_node_version() {
+    local fork="$1" branch="$2" repo="${3:-podman-desktop}" major version
+    branch="${branch:-HEAD}"
+    major=$(curl -fsSL "https://raw.githubusercontent.com/$fork/$repo/$branch/.nvmrc" | tr -d '[:space:]')
+    if [ -z "$major" ]; then
+        echo "Error: could not read .nvmrc from $fork/$repo@$branch" >&2
+        return 1
+    fi
+    version=$(curl -fsSL "https://nodejs.org/dist/latest-v$major.x/SHASUMS256.txt" | grep -oE 'node-v[0-9]+\.[0-9]+\.[0-9]+' | head -1 | sed 's/^node-//')
+    if [ -z "$version" ]; then
+        echo "Error: could not resolve latest Node.js v$major.x" >&2
+        return 1
+    fi
+    echo "$version"
+}
+
 # Create directory if it doesn't exist
 ensure_directory() {
     local dir_path="$1"
