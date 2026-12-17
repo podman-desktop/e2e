@@ -4,8 +4,9 @@
 # check_report.py checks the report against json-results.json, so a
 # hallucinated or incomplete triage never reaches Slack, and prepares it. The
 # skill's formatter then writes every failure, as Slack-sized messages, to
-# $OUTPUT_DIR/digest.json for post-evaluation-to-slack. The digest appears
-# only when everything passed: its presence is the signal to post.
+# $OUTPUT_DIR/digest.json for post-evaluation-to-slack. $OUTPUT_DIR is
+# agent-runner's private staging directory, published only when this script
+# succeeds, so the digest's presence is the signal to post.
 set -euo pipefail
 
 formatter=/etc/codex/skills/evaluate-e2e-results/scripts/slack_formatter.py

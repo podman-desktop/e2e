@@ -7,8 +7,9 @@ E2E failures. It reads the Playwright results of a run (`json-results.json`,
 produces:
 
 - the full JSON report (schema: `task/output.schema.json`) in the log of
-  run-agent's check step, and as `report.json` in its `output` workspace;
-- `digest.json` in that workspace, which `tkn/slack-task.yaml` posts to a Slack
+  run-agent's check step, and as `agent-runner/report.json` in its `output`
+  workspace;
+- `agent-runner/digest.json` in that workspace, which `tkn/slack-task.yaml` posts to a Slack
   Workflow Builder trigger: an overview of the run, then each failure group,
   worst first, with its reason once and every test it hit, in Slack-sized
   messages. It is written only when the report passed its checks, so its
@@ -65,7 +66,9 @@ backend from `PIPELINE_NAME`.
 The evaluation runs as the generic `run-agent` Task with this image. Slack
 delivery is a separate TaskRun that gets the digest (read-only) and the
 webhook, but never the model key or the results. The two Tasks share only the
-run's `evaluation/` directory on the PVC; run-agent has no Tekton results:
+run's `evaluation/` directory on the PVC: run-agent publishes its outputs as
+`evaluation/agent-runner/`, which is what the Slack task reads. run-agent has
+no Tekton results:
 
 ```yaml
 - name: evaluate-results
@@ -117,11 +120,11 @@ run's `evaluation/` directory on the PVC; run-agent has no Tekton results:
   workspaces:
   - name: digest
     workspace: pipelines-data
-    subPath: $(tasks.correlate.results.workspace-resources-path)/evaluation
+    subPath: $(tasks.correlate.results.workspace-resources-path)/evaluation/agent-runner
 ```
 
 The Slack task needs the same `when` on the `correlate` result as
-`evaluate-results`, because it binds the same subPath. It posts each message of
+`evaluate-results`, because its subPath uses the same result. It posts each message of
 `digest.json` in order, 2 s apart, at most 15 per run (the 15th says how many
 more were left out). Without `digest.json` (the evaluation failed or was
 skipped) it posts nothing and succeeds. It stops posting after 90 s, even in
@@ -152,7 +155,7 @@ podman run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/agent-runner \
   -v ./results/podman-desktop:/in:ro,Z -v ./out:/out:Z localhost/evaluation-agent:dev
 ```
 
-`out/` then holds `report.json` and, when the report passed its checks,
-`digest.json`. `make test` runs the unit tests of the report check.
+When the report passed its checks, `out/agent-runner/` holds `report.json` and
+`digest.json`; otherwise there is no `out/agent-runner/`. `make test` runs the unit tests of the report check.
 
 Release: `make oci-build oci-push tkn-push VERSION=x.y.z` (amd64 by default).
