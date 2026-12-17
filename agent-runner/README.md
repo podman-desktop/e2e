@@ -40,6 +40,7 @@ Runtime environment:
 | `AGENT_REPORT` | `$AGENT_STATE_DIR/report.json` | Where `run` writes the agent's answer and `check` reads it. |
 | `OUTPUT_DIR` | — | Optional writable directory for the outputs. `check` owns only `OUTPUT_DIR/agent-runner/`: it removes it first and, once every check has passed, publishes `report.json` and the files `post.sh` wrote there. Nothing else in `OUTPUT_DIR` is touched. |
 | `AGENT_EXIT_CODE` | — (`check` only) | The agent's exit code. `check` stops unless it is `0`. |
+| `AGENT_EXIT_CODE_FILE` | — (`check` only) | A file holding the agent's exit code, used instead of `AGENT_EXIT_CODE` (the Tekton step's `exitCode` file). `check` reads it after removing the previous outputs: at most a few bytes of a regular file, not a link or FIFO. |
 | `PIPELINE_NAME`, `ARTIFACTS_URL` | — | Run metadata for bundles that link back to the run. |
 | `RUN_INFO` | — | Free-form `key=value` lines describing the run, for the bundle to report. agent-runner does not read them. |
 
@@ -298,7 +299,7 @@ The same restrictions as the cluster pod, with rootless Podman:
 
 ```bash
 mkdir -p out
-podman run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/agent-runner \
+podman run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/agent-runner:U \
   --userns=keep-id --cap-drop ALL --security-opt no-new-privileges \
   -e CODEX_API_KEY -e INPUT_DIR=/in -v ./results:/in:ro,Z \
   -e OUTPUT_DIR=/out -v ./out:/out:Z \
@@ -310,7 +311,8 @@ lacks the container boundary of the Tekton Task. The outputs land in
 `out/agent-runner/`.
 
 `--userns=keep-id` runs the container as your own UID, so it can write `out/`.
-OpenShift runs it as an arbitrary UID in group 0 instead; `--user
+`:U` gives that UID the state tmpfs, which the image leaves to group 0 for
+OpenShift. OpenShift runs it as an arbitrary UID in group 0 instead; `--user
 1000770000:0` reproduces that only with rootful Podman, where that UID needs
-write access to `out/`. With rootful Podman on Linux, `keep-id` runs as root,
-so use the `--user` form there.
+write access to `out/`. With rootful Podman (on Linux, or a rootful Podman
+machine), `keep-id` runs as root, so use the `--user` form there.
