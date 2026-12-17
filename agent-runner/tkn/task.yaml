@@ -19,8 +19,9 @@ spec:
   description: >-
     Runs a headless Codex agent bundle (an image built FROM agent-runner),
     optionally over a read-only input directory. A separate step without the
-    key then checks the report and writes it, with whatever the bundle's
-    post.sh produces, to the output workspace; the full report also goes to
+    key then checks the report and, only when every check passed, publishes
+    it with whatever the bundle's post.sh produces as agent-runner/ in the
+    output workspace; the full report also goes to
     the log. It fails before the agent starts unless the pod runs as the
     agent-runner ServiceAccount with no API token, see README.md.
 
@@ -34,10 +35,12 @@ spec:
     optional: true
   - name: output
     description: >-
-      Optional per-run directory for the outputs: report.json, when the agent
-      returned a JSON object, and whatever the bundle's post.sh writes to
-      $OUTPUT_DIR. The check step empties it first and is the only step that
-      mounts it; the agent can never write to it.
+      Optional per-run directory for the outputs. The check step publishes
+      them as agent-runner/: report.json and whatever the bundle's post.sh
+      writes to $OUTPUT_DIR, all at once and only when every check passed. It
+      removes an earlier agent-runner/ first and touches nothing else here. It
+      is the only step that mounts the workspace; the agent can never write to
+      it.
     optional: true
 
   params:
