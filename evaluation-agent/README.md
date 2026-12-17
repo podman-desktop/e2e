@@ -149,7 +149,7 @@ make oci-build-all PLATFORM=linux/arm64 \
   AGENT_RUNNER_IMAGE=localhost/agent-runner:dev IMG=localhost/evaluation-agent:dev
 
 mkdir -p out
-podman run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/agent-runner \
+podman run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/agent-runner:U \
   --userns=keep-id --cap-drop ALL --security-opt no-new-privileges \
   -e CODEX_API_KEY -e INPUT_DIR=/in -e OUTPUT_DIR=/out \
   -v ./results/podman-desktop:/in:ro,Z -v ./out:/out:Z localhost/evaluation-agent:dev
