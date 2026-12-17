@@ -49,8 +49,9 @@ The entrypoint has two parts, and the Tekton Task runs each in its own step:
   `INPUT_DIR`, when set, must be readable) → create a fresh Codex home →
   `exec timeout … codex exec --ephemeral --output-schema … -o $AGENT_REPORT`.
 - **`agent-runner check`**, no model and no key: remove
-  `OUTPUT_DIR/agent-runner` → stop unless the agent exited 0 → require a
-  regular file of at most 1 MiB holding exactly one JSON object → print it to
+  `OUTPUT_DIR/agent-runner` → stop unless the agent exited 0 → read the
+  report once into a private copy (a regular file, not a link or FIFO, of at
+  most 1 MiB) → require exactly one JSON object in that copy → print it to
   the log and stage it, re-serialized, as `report.json` in a private directory
   → run `post.sh` under its own timeout, in a fresh `HOME` and working
   directory, with `OUTPUT_DIR` set to that private directory → publish the
@@ -142,9 +143,13 @@ The Task has no results: the outputs are files in this workspace's
 `agent-runner/` directory, and their presence is the signal. The agent never sees the workspace. It runs in the
 `agent` step and passes only its answer to the `check` step, through a
 pod-local volume. `check` runs in a new container, without the key, with its
-own `/tmp` and `HOME`. Anything the agent started has ended with its
-container, so only bundle code writes the outputs, and only after the report
-passed its checks.
+own `/tmp` and `HOME`, and it is the only step that mounts the `output`
+workspace, so only bundle code writes the outputs, and only after the report
+passed its checks. `check` does not rely on the agent having ended: Tekton
+starts a step when the previous one writes its completion file in
+`/tekton/run`, which the agent step can write itself. So `check` reads the
+report once, into a private copy, and everything it checks and publishes comes
+from that copy.
 
 The task runs under its own ServiceAccount, which the namespace that runs the
 pipeline creates. It holds no RoleBindings and mounts no token, so a
@@ -289,12 +294,12 @@ make tkn-push                           # run-agent Task bundle
 
 ## Local run
 
-The same restrictions as the cluster pod:
+The same restrictions as the cluster pod, with rootless Podman:
 
 ```bash
 mkdir -p out
 podman run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/agent-runner \
-  --user 1000770000:0 --cap-drop ALL --security-opt no-new-privileges \
+  --userns=keep-id --cap-drop ALL --security-opt no-new-privileges \
   -e CODEX_API_KEY -e INPUT_DIR=/in -v ./results:/in:ro,Z \
   -e OUTPUT_DIR=/out -v ./out:/out:Z \
   ghcr.io/podman-desktop/evaluation-agent:v0.2.0
@@ -303,3 +308,9 @@ podman run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/agent-runner \
 This runs `run` and then `check` in one container (see the flow above), so it
 lacks the container boundary of the Tekton Task. The outputs land in
 `out/agent-runner/`.
+
+`--userns=keep-id` runs the container as your own UID, so it can write `out/`.
+OpenShift runs it as an arbitrary UID in group 0 instead; `--user
+1000770000:0` reproduces that only with rootful Podman, where that UID needs
+write access to `out/`. With rootful Podman on Linux, `keep-id` runs as root,
+so use the `--user` form there.

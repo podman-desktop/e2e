@@ -188,10 +188,12 @@ spec:
         memory: "1Gi"
         cpu: "1"
 
-  # Checks the report and writes the outputs. A separate container: anything
-  # the agent started has ended with its container, this step has no key, and
-  # it is the only one that mounts the output workspace (isolated workspace).
-  # Its /tmp and HOME are its own, so nothing the agent left there is read.
+  # Checks the report and writes the outputs. A separate container: this step
+  # has no key, and it is the only one that mounts the output workspace
+  # (isolated workspace). Its /tmp and HOME are its own, so nothing the agent
+  # left there is read. The agent can write its own step's completion files in
+  # /tekton/run and so start this step while it still runs; that is why the
+  # check reads the report once, into a private copy, and publishes that copy.
   - name: check
     image: $(params.image)
     onError: continue
