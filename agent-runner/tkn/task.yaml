@@ -243,9 +243,9 @@ spec:
       if [[ "$OUTPUT_BOUND" == "true" ]]; then
         export OUTPUT_DIR="$OUTPUT_PATH"
       fi
-      AGENT_EXIT_CODE="$(cat '$(steps.step-agent.exitCode.path)' 2>/dev/null)" \
-        || AGENT_EXIT_CODE=unknown
-      export AGENT_EXIT_CODE
+      # The agent can write this file too: check reads it, bounded, only after
+      # removing the previous outputs.
+      export AGENT_EXIT_CODE_FILE='$(steps.step-agent.exitCode.path)'
       exec /usr/local/bin/agent-runner check
     resources:
       requests:

@@ -25,6 +25,7 @@ absolute() { if [[ "$1" == /* ]]; then printf '%s' "$1"; else printf '%s/%s' "$P
 task_dir="$(absolute "${AGENT_TASK_DIR:-/opt/agent/task}")"
 state_root="$(absolute "${AGENT_STATE_DIR:-/var/lib/agent-runner}")"
 report="$(absolute "${AGENT_REPORT:-$state_root/report.json}")"
+exit_code_file="${AGENT_EXIT_CODE_FILE:+$(absolute "$AGENT_EXIT_CODE_FILE")}"
 max_report_bytes=$((1024 * 1024))
 # The one entry the runner owns in $OUTPUT_DIR. It replaces it whole and touches
 # nothing else there, whatever the workspace is bound to.
@@ -112,11 +113,31 @@ check() {
   cd "$work"
 
   # The exit code only saves a pointless check; the report is checked anyway.
-  # Not a number means the Task could not read it: a configuration error.
+  # In Tekton it is a file in the agent step's metadata, which the agent can
+  # write too: read it only now, after the cleanup above, and read at most a few
+  # bytes of a regular file, without following a link or blocking on a FIFO.
+  if [[ -n "$exit_code_file" ]]; then
+    AGENT_EXIT_CODE="$(python3 -I - "$exit_code_file" <<'PY'
+import os, re, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except OSError:
+    sys.exit(1)
+with os.fdopen(fd, "rb") as f:
+    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        sys.exit(1)
+    data = f.read(5)
+if not re.fullmatch(rb"[0-9]{1,3}\n?", data):
+    sys.exit(1)
+print(int(data))
+PY
+    )" || AGENT_EXIT_CODE=""
+  fi
+  # Not a number means it could not be read: a configuration error.
   case "${AGENT_EXIT_CODE:-}" in
     0) ;;
     124) die 124 "agent timed out" ;;
-    "" | *[!0-9]*) die 2 "could not read the agent's exit code (AGENT_EXIT_CODE='${AGENT_EXIT_CODE:-}')" ;;
+    "" | *[!0-9]*) die 2 "could not read the agent's exit code${exit_code_file:+ from $exit_code_file} (got '${AGENT_EXIT_CODE:-}')" ;;
     *) die 1 "agent exited with code $AGENT_EXIT_CODE" ;;
   esac
   # The agent can still be running here: it can write its step's completion
