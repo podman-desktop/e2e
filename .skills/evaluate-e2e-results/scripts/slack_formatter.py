@@ -28,8 +28,9 @@ Environment variables (substitute for CLI args):
 
 Optional input keys besides the skill's output, added by a post-processing step:
   run_started  — ISO 8601 start time of the test run
-  unanalysed   — [{test, spec_file, line}]: failed tests the evaluator did not
-                 reach (over its failure budget), listed without a verdict
+  unanalysed   — [{test, suite, spec_file, line}]: failed tests the evaluator
+                 did not reach (over its failure budget), listed without a
+                 verdict; suite is optional
 """
 import argparse
 import json
@@ -340,15 +341,25 @@ class Digest:
         self.backend = BACKEND_TOKENS.get(provider.lower(), provider) or name_backend
 
     def _unanalysed(self, entries: list) -> list[dict]:
-        """Failed tests the evaluator never reached, minus any it did report."""
-        seen = {(f.get("test"), os.path.basename(f.get("spec_file") or "")) for f in self.failures}
+        """Failed tests the evaluator never reached, minus any it did report.
+
+        An entry with a `suite` is matched on its describe path too: two
+        describe blocks in one file can hold tests of the same title, and only
+        one of them may have been analysed. An entry without one falls back to
+        title and file name.
+        """
+        def key(f: dict, with_suite: bool) -> tuple:
+            short = (f.get("test"), os.path.basename(f.get("spec_file") or ""))
+            return short + (" ".join(str(f.get("suite") or "").split()),) if with_suite else short
+
+        seen = {key(f, w) for f in self.failures for w in (True, False)}
         out = []
         for e in entries:
             if not isinstance(e, dict):
                 continue
-            key = (e.get("test"), os.path.basename(e.get("spec_file") or ""))
-            if key not in seen:
-                seen.add(key)
+            k = key(e, "suite" in e)
+            if k not in seen:
+                seen.add(k)
                 out.append(e)
         return out
 
