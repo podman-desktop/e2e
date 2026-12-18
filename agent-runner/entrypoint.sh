@@ -27,8 +27,10 @@ state_root="$(absolute "${AGENT_STATE_DIR:-/var/lib/agent-runner}")"
 report="$(absolute "${AGENT_REPORT:-$state_root/report.json}")"
 exit_code_file="${AGENT_EXIT_CODE_FILE:+$(absolute "$AGENT_EXIT_CODE_FILE")}"
 max_report_bytes=$((1024 * 1024))
-# The one entry the runner owns in $OUTPUT_DIR. It replaces it whole and touches
-# nothing else there, whatever the workspace is bound to.
+# The entry the runner owns in $OUTPUT_DIR. It replaces it whole, through its
+# staging copy .agent-runner.tmp, and touches nothing else there, whatever the
+# workspace is bound to. The copy's name is fixed so that a later attempt removes
+# what a killed one left.
 out_name=agent-runner
 
 # INPUT_DIR is optional: a job without input data runs with nothing mounted.
@@ -77,12 +79,13 @@ run() {
   log "agent-runner: model=$model effort=$effort timeout=$agent_timeout input=${INPUT_DIR:-none}"
   cd "$run_dir/work"
   # exec: Tekton's TERM goes to timeout, which passes it on to Codex.
+  # --: a prompt may start with a dash (a Markdown list or front matter).
   exec env CODEX_HOME="$run_dir/home" XDG_CACHE_HOME="$run_dir/cache" \
     timeout --signal=TERM --kill-after=10s "$agent_timeout" \
     codex exec -c "model=$model_toml" -c "model_reasoning_effort=\"$effort\"" \
       --ephemeral --skip-git-repo-check \
       --output-schema "$task_dir/output.schema.json" \
-      --output-last-message "$report" "$prompt" </dev/null
+      --output-last-message "$report" -- "$prompt" </dev/null
 }
 
 check() {
