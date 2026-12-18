@@ -289,6 +289,8 @@ filesystem except the output directory, `network.enabled = false`) and restrict
 ```bash
 make oci-build                          # ghcr.io/podman-desktop/agent-runner:v$(VERSION), linux/amd64
 make oci-build PLATFORM=linux/arm64 IMG=localhost/agent-runner:dev   # local testing on Apple Silicon
+make test                               # tests of entrypoint.sh; needs Linux
+make test-image IMG=localhost/agent-runner:dev   # the same tests inside the image, e.g. on macOS
 make oci-push
 make tkn-push                           # run-agent Task bundle
 ```

@@ -201,7 +201,9 @@ case "${1:-}" in
   "")
     rc=0
     "$0" run || rc=$?
-    exec env -u CODEX_API_KEY AGENT_EXIT_CODE="$rc" "$0" check
+    # This run's status only: an inherited file would win over it, and a run that
+    # failed early has left an older report in place.
+    exec env -u CODEX_API_KEY -u AGENT_EXIT_CODE_FILE AGENT_EXIT_CODE="$rc" "$0" check
     ;;
   *) die 2 "usage: agent-runner [run|check]" ;;
 esac
