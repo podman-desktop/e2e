@@ -21,6 +21,18 @@ oci-build:
 	${CONTAINER_MANAGER} build -t ${IMG} -f Containerfile --platform ${PLATFORM} \
 		--build-arg CODEX_CLI_VERSION=${CODEX_CLI_VERSION} ${EXTRA_BUILD_ARGS} .
 
+# Tests of entrypoint.sh (python3 3.10+, jq, GNU coreutils; skipped on macOS)
+.PHONY: test
+test:
+	python3 -m unittest discover -s tests
+
+# The same tests inside the image: run oci-build first
+.PHONY: test-image
+test-image:
+	${CONTAINER_MANAGER} run --rm --network none --read-only --tmpfs /tmp:exec \
+		-v "$(CURDIR):/src:ro,z" -w /src --entrypoint python3 ${IMG} \
+		-m unittest discover -s tests
+
 # Push the container image # requires user to be logged into a registry
 .PHONY: oci-push
 oci-push:
