@@ -17,6 +17,7 @@ REPORT = {"verdict": "ok"}
 # Writes $STUB_ANSWER where codex would, and exits with $STUB_EXIT.
 CODEX = """#!/usr/bin/env bash
 [[ -n "$CODEX_API_KEY" ]] || exit 99
+printf '%s\\0' "$@" >"$HOME/codex.args"
 while (( $# )); do
   if [[ "$1" == --output-last-message ]]; then printf '%s' "$STUB_ANSWER" >"$2"; fi
   shift
@@ -58,6 +59,7 @@ class EntrypointTest(unittest.TestCase):
         self.write("state/report.json", json.dumps({"verdict": "old"}))
         self.write("out/agent-runner/digest.json", '{"parts": ["old"]}')
         self.write("out/agent-runner/old.txt", "old")
+        os.mkdir(self.path("out/.agent-runner.tmp"))
         self.write("out/other.txt", "not the runner's")
 
     def path(self, name):
@@ -180,6 +182,15 @@ class EntrypointTest(unittest.TestCase):
         rc, err = self.runner(CODEX_API_KEY="fake", STUB_ANSWER=json.dumps(REPORT))
         self.assertEqual(rc, 0, err)
         self.assert_published()
+
+    def test_prompt_may_start_with_a_dash(self):
+        self.write("task/prompt.md", "- Evaluate {{INPUT_DIR}}")
+        rc, err = self.runner(CODEX_API_KEY="fake", STUB_ANSWER=json.dumps(REPORT))
+        self.assertEqual(rc, 0, err)
+        with open(self.path("codex.args")) as f:
+            args = f.read().split("\0")[:-1]
+        # codex takes it for an option unless -- comes first.
+        self.assertEqual(args[-2:], ["--", f"- Evaluate {os.path.realpath(self.path('in'))}"])
 
     def test_local_run_uses_its_own_exit_status(self):
         """A run that stops before Codex leaves the old report in place, so an

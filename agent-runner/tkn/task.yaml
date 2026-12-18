@@ -38,14 +38,16 @@ spec:
       Optional per-run directory for the outputs. The check step publishes
       them as agent-runner/: report.json and whatever the bundle's post.sh
       writes to $OUTPUT_DIR, all at once and only when every check passed. It
-      removes an earlier agent-runner/ first and touches nothing else here. It
-      is the only step that mounts the workspace; the agent can never write to
-      it.
+      removes an earlier agent-runner/ and its staging copy .agent-runner.tmp/
+      first and touches nothing else here. It is the only step that mounts the
+      workspace; the agent can never write to it.
     optional: true
 
   params:
   - name: image
-    description: 'Agent bundle image, ie: ghcr.io/podman-desktop/evaluation-agent:v0.2.0'
+    description: >-
+      Agent bundle image, ie: ghcr.io/podman-desktop/evaluation-agent:v0.2.0.
+      Build it on the agent-runner version this Task comes from, see README.md
   - name: input-path
     description: Path inside the input workspace the agent works on; ignored without it
     default: '.'

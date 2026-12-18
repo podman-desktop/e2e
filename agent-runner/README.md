@@ -38,7 +38,7 @@ Runtime environment:
 | `AGENT_TIMEOUT` | `12m` | Hard wall-clock limit for the agent (GNU `timeout` syntax). |
 | `AGENT_POST_TIMEOUT` | `1m` | Hard wall-clock limit for `post.sh`. Keep `AGENT_TIMEOUT` + `AGENT_POST_TIMEOUT` plus the image pull below the pipelineTask timeout (15m in the examples): a TaskRun killed by that timeout fails despite `onError: continue`. |
 | `AGENT_REPORT` | `$AGENT_STATE_DIR/report.json` | Where `run` writes the agent's answer and `check` reads it. |
-| `OUTPUT_DIR` | — | Optional writable directory for the outputs. `check` owns only `OUTPUT_DIR/agent-runner/`: it removes it first and, once every check has passed, publishes `report.json` and the files `post.sh` wrote there. Nothing else in `OUTPUT_DIR` is touched. |
+| `OUTPUT_DIR` | — | Optional writable directory for the outputs. `check` owns only `OUTPUT_DIR/agent-runner/`: it removes it first and, once every check has passed, publishes `report.json` and the files `post.sh` wrote there. It stages them in `OUTPUT_DIR/.agent-runner.tmp/`, also its own, and touches nothing else in `OUTPUT_DIR`. |
 | `AGENT_EXIT_CODE` | — (`check` only) | The agent's exit code. `check` stops unless it is `0`. |
 | `AGENT_EXIT_CODE_FILE` | — (`check` only) | A file holding the agent's exit code, used instead of `AGENT_EXIT_CODE` (the Tekton step's `exitCode` file). `check` reads it after removing the previous outputs: at most a few bytes of a regular file, not a link or FIFO. |
 | `PIPELINE_NAME`, `ARTIFACTS_URL` | — | Run metadata for bundles that link back to the run. |
@@ -139,6 +139,11 @@ later task consumes the outputs, e.g. a Slack task that posts a digest:
     workspace: pipelines-data
     subPath: $(tasks.correlate.results.workspace-resources-path)/evaluation
 ```
+
+Upgrade the Task and the bundle image together: the image holds the entrypoint
+the Task calls. With an image built on an older agent-runner, `check` may not
+find the agent's exit code, and then it publishes nothing while the PipelineRun
+still succeeds.
 
 The Task has no results: the outputs are files in this workspace's
 `agent-runner/` directory, and their presence is the signal. The agent never sees the workspace. It runs in the
@@ -279,6 +284,11 @@ filesystem except the output directory, `network.enabled = false`) and restrict
   the spend-capped API key.
 - **The key is in the Codex process environment.** A command can still read
   `/proc/<pid>/environ` as the same UID. The spend cap and rotation bound this.
+- **The agent can fake its exit status.** Its step can write its own completion
+  and exit-code files in `/tekton/run`, and a Task has no signal it could not
+  write. So outputs do not prove that the agent finished: a run that then fails
+  or times out may have published a report. It gains no more than that. The agent
+  writes the report anyway, and `check` validates it whatever the exit code says.
 - **Egress is not restricted.** NetworkPolicy filters by IP and the model API is
   behind a CDN, so it can't tell "OpenAI" from "any HTTPS host". If needed, add a
   pod-label NetworkPolicy (port 443 to non-cluster CIDRs + DNS) or an egress
