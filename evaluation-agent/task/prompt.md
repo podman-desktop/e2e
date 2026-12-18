@@ -5,6 +5,6 @@ Set `export RESULTS_DIR={{INPUT_DIR}}` before running the skill's commands. Do n
 Return the complete evaluation as JSON matching the supplied output schema:
 - use null for platform fields the artifacts do not support;
 - use null for skipped_analysis when no tests were skipped;
-- use false and 0 for truncated and truncated_count when there are 20 failures or fewer.
+- use false and 0 for truncated and truncated_count when Step 1 of the skill prints 20 records or fewer.
 
 Reporting is handled by the caller; do not send notifications.

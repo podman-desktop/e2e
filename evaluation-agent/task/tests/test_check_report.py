@@ -12,27 +12,32 @@ import check_report  # noqa: E402
 
 
 def spec(title, ok, file="a.spec.ts", status="failed", line=1):
-    """A Playwright spec with one test; a failed one retried twice."""
-    results = [{"status": status}, {"status": status}] if not ok else [{"status": "passed"}]
-    return {"title": title, "ok": ok, "file": file, "line": line, "tests": [{"results": results}]}
+    """A Playwright spec with one test; a failed one retried once."""
+    return project_spec(title, ("expected", "passed") if ok else ("unexpected", status, status),
+                        file=file, line=line)
+
+
+def project_spec(title, *projects, file="a.spec.ts", line=1):
+    """A spec with one test per project: its final outcome, then its results."""
+    return {"title": title, "ok": all(p[0] != "unexpected" for p in projects), "file": file, "line": line,
+            "tests": [{"projectName": f"p{i}", "status": outcome,
+                       "results": [{"status": r, "error": {"message": "e"}} for r in attempts]}
+                      for i, (outcome, *attempts) in enumerate(projects)]}
 
 
 def results(suites, errors=(), skipped=0, duration=1000):
-    passed = failed = 0
+    count = {"expected": 0, "unexpected": 0, "flaky": 0}
 
     def walk(ss):
-        nonlocal passed, failed
         for s in ss:
             for sp in s.get("specs", []):
-                if sp["ok"]:
-                    passed += 1
-                else:
-                    failed += 1
+                for t in sp["tests"]:
+                    count[t["status"]] += 1
             walk(s.get("suites", []))
 
     walk(suites)
     return {"suites": suites, "errors": list(errors),
-            "stats": {"expected": passed, "unexpected": failed, "skipped": skipped, "flaky": 0,
+            "stats": {**count, "skipped": skipped,
                       "duration": duration, "startTime": "2026-12-15T10:00:00Z"}}
 
 
@@ -45,9 +50,9 @@ def failure(test, suite="", spec_file="tests/src/a.spec.ts"):
 
 def report(res, failures, truncated_count=None, skipped_analysis=None):
     st = res["stats"]
-    return {"summary": {"total": st["expected"] + st["unexpected"] + st["skipped"],
+    return {"summary": {"total": st["expected"] + st["unexpected"] + st["skipped"] + st["flaky"],
                         "passed": st["expected"], "failed": st["unexpected"],
-                        "skipped": st["skipped"], "flaky": 0, "duration_s": st["duration"] / 1000},
+                        "skipped": st["skipped"], "flaky": st["flaky"], "duration_s": st["duration"] / 1000},
             "failures": failures, "skipped_analysis": skipped_analysis,
             "platform": {"os": "linux", "arch": None},
             "truncated": truncated_count is not None, "truncated_count": truncated_count or 0}
@@ -73,6 +78,31 @@ SAME_TITLE_TWO = results([file_suite(describe("one", spec("X", False)),
 MANY = results([file_suite(specs=[spec(f"T{i}", False) for i in range(21)])])
 ONE_FAILED = results([file_suite(specs=[spec("A fails", False), spec("B passes", True)])])
 SETUP_ERROR = results([], errors=[{"message": "globalSetup failed"}])
+# Two spec files that do not load, so no test exists.
+TWO_ERRORS = results([], errors=[{"message": "Cannot find module './a'"}, {"message": "Cannot find module './b'"}])
+# As Playwright reports two projects: one spec, with a test for each.
+PROJECTS = results([file_suite(describe(
+    "one",
+    project_spec("fails, flaky", ("unexpected", "failed", "failed"), ("flaky", "failed", "passed")),
+    project_spec("fails, passes", ("unexpected", "failed", "failed"), ("expected", "passed")),
+    project_spec("fails in both", ("unexpected", "failed", "failed"), ("unexpected", "timedOut", "timedOut")),
+    project_spec("flaky", ("flaky", "failed", "passed"), ("expected", "passed"))))])
+
+SKILL = os.path.join(TASK_DIR, "..", "..", ".skills", "evaluate-e2e-results", "SKILL.md")
+
+
+def skill_records(res):
+    """What the skill's Step 1 command prints for these results: the summary and
+    the records the agent is told to copy."""
+    with open(SKILL, encoding="utf-8") as f:
+        command = f.read().split("## Step 1", 1)[1].split("```bash\n", 1)[1].split("```", 1)[0]
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "json-results.json"), "w") as f:
+            json.dump(res, f)
+        out = subprocess.run(["bash", "-c", command], env={**os.environ, "RESULTS_DIR": d},
+                             capture_output=True, text=True, check=True).stdout
+    records = json.loads("[" + out.replace("\n}\n{", "\n},\n{") + "]")
+    return records[0]["summary"], records[1:]
 
 
 FORMATTER = os.path.join(TASK_DIR, "..", "..", ".skills", "evaluate-e2e-results",
@@ -99,13 +129,13 @@ class Validate(unittest.TestCase):
 
     def test_same_title_one_of_two_listed(self):
         self.assertProblem(report(SAME_TITLE, [failure("X", "one"), failure("Y", "two")]),
-                           SAME_TITLE, "a.spec.ts: X (listed 1 of 2)")
+                           SAME_TITLE, "failures omits 1 of the first 3 failed test(s): a.spec.ts: two > X")
 
     def test_same_title_listed_twice_with_one_suite(self):
         # The formatter merges these into one test, so one X is not in Slack.
         self.assertProblem(report(SAME_TITLE, [failure("X", "one"), failure("X", "one"),
                                                failure("Y", "two")]),
-                           SAME_TITLE, "listed 1 of 2")
+                           SAME_TITLE, "a.spec.ts: two > X")
 
     def test_duplicate_entry_is_allowed(self):
         self.assertValid(report(ONE_FAILED, [failure("A fails"), failure("A fails")]), ONE_FAILED)
@@ -115,11 +145,52 @@ class Validate(unittest.TestCase):
 
     def test_truncated_with_duplicate(self):
         rep = report(MANY, [failure(f"T{i}") for i in range(19)] + [failure("T0")], 1)
-        self.assertProblem(rep, MANY, "failures lists 19 failed test(s) and truncated_count says 1")
+        self.assertProblem(rep, MANY, "failures omits 1 of the first 20 failed test(s): a.spec.ts: T19")
+
+    def test_truncated_within_budget(self):
+        # Truncation is for what is past the budget, not for skipping the work.
+        self.assertProblem(report(ONE_FAILED, [], 1), ONE_FAILED, "failures omits 1 of the first 1 failed test(s)")
+
+    def test_truncated_skips_an_early_failure(self):
+        rep = report(MANY, [failure(f"T{i}") for i in range(1, 21)], 1)
+        self.assertProblem(rep, MANY, "failures omits 1 of the first 20 failed test(s): a.spec.ts: T0")
+
+    def test_truncated_count_is_wrong(self):
+        listed = [failure(f"T{i}") for i in range(20)]
+        for count in (None, 0, 2):
+            with self.subTest(truncated_count=count):
+                self.assertProblem(report(MANY, listed, count), MANY, "json-results.json has 21")
+
+    def test_projects_count_by_final_outcome(self):
+        listed = [failure(t, "one") for t in ("fails, flaky", "fails, passes", "fails in both")]
+        self.assertValid(report(PROJECTS, listed), PROJECTS)
+        self.assertProblem(report(PROJECTS, listed[:2]), PROJECTS, "a.spec.ts: one > fails in both")
+        self.assertProblem(report(PROJECTS, listed + [failure("flaky", "one")]), PROJECTS,
+                           "failures lists 1 test(s) that did not fail")
+
+    def test_invented_suite(self):
+        rep = report(ONE_FAILED, [failure("A fails"), failure("A fails", "invented")])
+        self.assertProblem(rep, ONE_FAILED, "did not fail, json-results.json has 0 top-level error(s): "
+                                            "a.spec.ts: invented > A fails")
+
+    def test_invented_suite_does_not_pass_as_a_top_level_error(self):
+        res = results([file_suite(specs=[spec("A fails", False)])], errors=[{"message": "teardown"}])
+        rep = report(res, [failure("A fails"), failure("A fails", "invented")])
+        self.assertProblem(rep, res, "a.spec.ts: invented > A fails")
+
+    def test_reworded_suite_is_allowed(self):
+        self.assertValid(report(SAME_TITLE_TWO, [failure("X", "reworded"), failure("X", "one")]), SAME_TITLE_TWO)
+
+    def test_same_title_and_suite_in_two_directories(self):
+        res = results([{"title": f, "specs": [], "suites": [describe("one", spec("X", False, file=f))]}
+                       for f in ("a.spec.ts", "sub/a.spec.ts")])
+        both = [failure("X", "one", "tests/sub/a.spec.ts"), failure("X", "one", "tests/a.spec.ts")]
+        self.assertValid(report(res, both), res)
+        self.assertProblem(report(res, both[:1]), res, "failures omits 1 of the first 2")
 
     def test_failure_left_out(self):
         self.assertProblem(report(SAME_TITLE, [failure("X", "one"), failure("X", "two")]),
-                           SAME_TITLE, "failures omits 1 failed test(s): a.spec.ts: Y")
+                           SAME_TITLE, "failed test(s): a.spec.ts: two > Y")
 
     def test_invented_failure(self):
         self.assertProblem(report(ONE_FAILED, [failure("A fails"), failure("B passes")]),
@@ -130,7 +201,23 @@ class Validate(unittest.TestCase):
                          SETUP_ERROR)
 
     def test_setup_error_not_reported(self):
-        self.assertProblem(report(SETUP_ERROR, []), SETUP_ERROR, "1 top-level error(s) but failures is empty")
+        self.assertProblem(report(SETUP_ERROR, []), SETUP_ERROR, "failures lists 0 of 1 top-level error(s)")
+
+    def test_every_top_level_error_is_reported(self):
+        errors = [failure(f"Top-level error {i}", spec_file="") for i in (1, 2)]
+        self.assertValid(report(TWO_ERRORS, errors), TWO_ERRORS)
+        self.assertProblem(report(TWO_ERRORS, errors[:1]), TWO_ERRORS, "failures lists 1 of 2 top-level error(s)")
+        # Truncation does not excuse it either.
+        self.assertProblem(report(TWO_ERRORS, errors[:1], 1), TWO_ERRORS, "failures lists 1 of 2")
+
+    def test_repeated_top_level_error_counts_once(self):
+        res = results([], errors=[{"message": "same"}, {"message": "same"}])
+        self.assertValid(report(res, [failure("Top-level error 1", spec_file="")]), res)
+
+    def test_top_level_error_next_to_a_failed_test(self):
+        res = results([file_suite(specs=[spec("A fails", False)])], errors=[{"message": "teardown"}])
+        self.assertProblem(report(res, [failure("A fails")]), res, "failures lists 0 of 1 top-level error(s)")
+        self.assertValid(report(res, [failure("Top-level error 1", spec_file="td.ts"), failure("A fails")]), res)
 
     def test_setup_error_with_invented_failure(self):
         rep = report(SETUP_ERROR, [failure("globalSetup", spec_file="global-setup.ts"), failure("Other")])
@@ -193,10 +280,55 @@ class Prepare(unittest.TestCase):
         out = check_report.prepare(rep, SAME_TITLE_TWO)
         self.assertEqual(len(out["unanalysed"]), 1)
 
+    def test_truncated_with_top_level_errors(self):
+        # The errors take their share of the budget.
+        res = results([file_suite(specs=[spec(f"T{i}", False) for i in range(20)])],
+                      errors=[{"message": "e1"}])
+        listed = [failure("Top-level error 1", spec_file="")] + [failure(f"T{i}") for i in range(19)]
+        rep = report(res, listed, 1)
+        self.assertEqual(check_report.validate(rep, res), [])
+        self.assertEqual([e["test"] for e in check_report.prepare(rep, res)["unanalysed"]], ["T19"])
+
+    def test_truncated_names_left_out_top_level_errors(self):
+        res = results([], errors=[{"message": f"e{i}\nstack"} for i in range(1, 22)])
+        rep = report(res, [failure(f"Top-level error {i}", spec_file="") for i in range(1, 21)], 1)
+        self.assertEqual(check_report.validate(rep, res), [])
+        self.assertEqual([e["test"] for e in check_report.prepare(rep, res)["unanalysed"]],
+                         ["Top-level error 21: e21"])
+
     def test_nested_describe_path(self):
         res = results([file_suite({"title": "outer", "specs": [],
                                    "suites": [describe("inner", spec("X", False))]})])
         self.assertEqual(check_report.failed_tests(res)[0][0], "outer > inner")
+
+
+class SkillStep1(unittest.TestCase):
+    """The skill's command and this check must count the same failures: a report
+    that copies the command's records has to pass."""
+
+    def test_records_make_a_valid_report(self):
+        windows = results([file_suite(specs=[spec("A", False, file="specs\\a.spec.ts")])])
+        mixed = results([file_suite(describe("d", spec("A", False)))],
+                        errors=[{"message": "e1"}, {"message": "e1"},
+                                {"message": "e2", "location": {"file": "/ci/repo/td.ts", "line": 3}}])
+        mixed["config"] = {"rootDir": "/ci/repo"}
+        cases = {"same title": (SAME_TITLE, 3), "projects": (PROJECTS, 3), "two errors": (TWO_ERRORS, 2),
+                 "errors and a test": (mixed, 3), "windows": (windows, 1), "over budget": (MANY, 21)}
+        for name, (res, expected) in cases.items():
+            with self.subTest(name):
+                summary, records = skill_records(res)
+                self.assertEqual(len(records), expected)
+                left_out = max(0, len(records) - check_report.BUDGET)
+                rep = report(res, [failure(r["test"], r["suite"], r["spec_file"])
+                                   for r in records[:check_report.BUDGET]], left_out or None)
+                rep["summary"] = summary
+                self.assertEqual(check_report.validate(rep, res), [])
+        self.assertEqual([(r["test"], r["spec_file"], r["line"]) for r in skill_records(mixed)[1]],
+                         [("Top-level error 1", "", None), ("Top-level error 2", "td.ts", 3), ("A", "a.spec.ts", 1)])
+
+    def test_attempts_add_up_over_the_projects_that_failed(self):
+        self.assertEqual([(r["test"], r["attempts"]) for r in skill_records(PROJECTS)[1]],
+                         [("fails, flaky", 2), ("fails, passes", 2), ("fails in both", 4)])
 
 
 class Main(unittest.TestCase):
@@ -218,7 +350,7 @@ class Main(unittest.TestCase):
     def test_invalid_exits_1(self):
         p = self.run_main(report(ONE_FAILED, []), ONE_FAILED)
         self.assertEqual(p.returncode, 1)
-        self.assertIn("failures omits 1 failed test(s)", p.stderr)
+        self.assertIn("failures omits 1 of the first 1 failed test(s)", p.stderr)
         self.assertEqual(p.stdout, "")
 
     def test_wrong_shape_exits_1(self):
