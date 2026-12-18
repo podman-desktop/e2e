@@ -45,6 +45,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Run agent-runner tests
+        run: make -C agent-runner test
+
       - name: Run evaluation-agent unit tests
         run: make -C evaluation-agent test
 

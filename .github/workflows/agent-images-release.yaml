@@ -105,6 +105,9 @@ jobs:
           check "$AGENT_RUNNER_REPO" "$AGENT_RUNNER_VERSION" agent-runner
           check "$EVALUATION_AGENT_REPO" "$EVALUATION_AGENT_VERSION" evaluation-agent
 
+      - name: Run agent-runner tests
+        run: make -C agent-runner test
+
       - name: Run evaluation-agent unit tests
         run: make -C evaluation-agent test
 

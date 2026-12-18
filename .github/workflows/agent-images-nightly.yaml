@@ -63,6 +63,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Run agent-runner tests
+        run: make -C agent-runner test
+
       - name: Run evaluation-agent unit tests
         run: make -C evaluation-agent test
 
