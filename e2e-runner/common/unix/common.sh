@@ -23,7 +23,8 @@ add_to_path() {
 resolve_node_version() {
     local fork="$1" branch="$2" repo="${3:-podman-desktop}" major version
     branch="${branch:-HEAD}"
-    major=$(curl -fsSL "https://raw.githubusercontent.com/$fork/$repo/$branch/.nvmrc" | tr -d '[:space:]')
+    major=$(curl -fsSL "https://raw.githubusercontent.com/$fork/$repo/$branch/.nvmrc") || major=""
+    major=$(printf '%s' "$major" | tr -d '[:space:]')
     if [ -z "$major" ]; then
         echo "Error: could not read .nvmrc from $fork/$repo@$branch" >&2
         return 1

@@ -144,7 +144,7 @@ fi
 
 # node installation
 if ! command -v node &> /dev/null; then
-    [ -n "$nodeVersion" ] || nodeVersion=$(resolve_node_version "$fork" "$branch" "$repo") || exit 1
+    [ -n "$nodeVersion" ] || nodeVersion=$(resolve_node_version "$fork" "$branch" "podman-desktop") || exit 1
     # architecture in [arm64, x86_64] -> node arch strings in [arm64, x64]
     if [ "$architecture" == "x86_64" ]; then
         nodeArch="x64"
