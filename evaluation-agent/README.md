@@ -36,21 +36,23 @@ Slack:
 - `summary.passed/failed/skipped/flaky/total` equal Playwright's
   `stats.expected/unexpected/skipped/flaky` (and their sum);
 - `summary.duration_s` matches `stats.duration` (ms → s, ±0.02);
-- `failures` lists every failed test, counted as the skill's Step 1 counts them
-  (a spec that is not ok, with a failed, timed-out or interrupted result).
-  Tests are matched by title and spec file name. Tests in different describe
-  blocks or directories can share both, so such a test must be listed as often
-  as it failed, with distinct `suite`s: the formatter merges entries with the
-  same test, suite and file. Past the skill's 20-failure budget,
-  `truncated_count` accounts for each one left out;
-- a top-level error in `json-results.json` (a `globalSetup` failure, with no
-  test counted) is reported, and `failures` lists at most one test that did not
-  fail per such error;
+- `failures` lists every failed test, counted as the skill's Step 1 counts them:
+  a spec that failed for good in at least one Playwright project (a project that
+  passed on a retry does not count), once however many projects it failed in;
+- each entry stands for a failed test of its own, matched by title and spec file
+  name, then by describe path and directory when tests share those. An entry
+  with no failed test left to match is rejected;
+- every top-level error in `json-results.json` (`globalSetup`, a spec file that
+  does not load, a teardown) has an entry too, whether or not tests failed. The
+  check counts these entries; it cannot tell which error each one describes;
+- only what is past the skill's 20-failure budget may be left out (the errors
+  count first, then the tests in report order), and `truncated_count` accounts
+  for each one;
 - `skipped_analysis` is present when `skipped > 0`.
 
 Then it removes the null fields that the schema requires and the skill omits,
 and adds the run's start time and, when the skill hit its 20-failure budget, the
-failed tests it never reached (from `json-results.json`, listed without a
+failures it never reached (from `json-results.json`, listed without a
 verdict). `post.sh` passes the result to the skill's
 `scripts/slack_formatter.py --split-chars 3500`, which writes every failure,
 nothing left out, to `$OUTPUT_DIR/digest.json` (`{"parts": [...]}`).

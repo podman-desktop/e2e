@@ -10,11 +10,11 @@ prints the prepared report; otherwise it prints each problem and exits 1.
 import json
 import os
 import sys
-from collections import Counter, defaultdict
 
-# The skill's Step 1 lists a test as failed when its spec is not ok and one of
-# its results failed, timed out or was interrupted. Count failures the same way.
+# What the skill's Step 1 lists, counted the same way here: each top-level error,
+# then each failed test. It analyses the first BUDGET of them.
 FAILED_RESULTS = {"failed", "timedOut", "interrupted"}
+BUDGET = 20
 DURATION_TOLERANCE_S = 0.02
 MAX_UNANALYSED = 500
 
@@ -25,9 +25,14 @@ def slash(path):
 
 
 def spec_name(path):
-    """The spec file name. The report has repo-relative paths, json-results.json
-    paths relative to the test dir."""
     return slash(path).rsplit("/", 1)[-1]
+
+
+def same_path(a, b):
+    """The report has repo-relative paths, json-results.json paths relative to
+    the test dir, so one can be the end of the other."""
+    a, b = "/" + slash(a).lstrip("/"), "/" + slash(b).lstrip("/")
+    return a.endswith(b) or b.endswith(a)
 
 
 def describe_path(text):
@@ -37,10 +42,14 @@ def describe_path(text):
 
 
 def failed_tests(results):
-    """(describe path, spec) for each failed test, in report order. A spec runs
-    once per Playwright project, so it can appear more than once. The path is
+    """(describe path, spec) for each failed test, in report order. The path is
     built as in the skill's Step 1: the outermost suite is the spec file and is
-    left out."""
+    left out.
+
+    A spec holds one test per Playwright project, each with its final outcome:
+    one that passed on a retry is "flaky", not "unexpected". A spec that failed
+    in several projects is one failure: a report entry has no project, and the
+    formatter would merge the entries."""
     out = []
 
     def walk(suites, path, depth):
@@ -48,20 +57,54 @@ def failed_tests(results):
             title = suite.get("title", "")
             current = path if depth == 0 else (f"{path} > {title}" if path else title)
             for spec in suite.get("specs") or []:
-                if spec.get("ok", True):
-                    continue
-                for test in spec.get("tests") or []:
-                    if any(r.get("status") in FAILED_RESULTS for r in test.get("results") or []):
-                        out.append((current, spec))
+                if any(r.get("status") in FAILED_RESULTS
+                       for test in spec.get("tests") or [] if test.get("status") == "unexpected"
+                       for r in test.get("results") or []):
+                    out.append((current, spec))
             walk(suite.get("suites"), current, depth + 1)
 
     walk(results.get("suites"), "", 0)
     return out
 
 
-def failed_specs(results):
-    """One spec per failed test, in report order."""
-    return [spec for _, spec in failed_tests(results)]
+def top_level_errors(results):
+    """The messages of the errors outside any test (globalSetup, a spec file
+    that does not load, a teardown), each once."""
+    return list(dict.fromkeys(str(e.get("message") or e.get("value") or "")
+                              for e in results.get("errors") or []))
+
+
+def match(report, tests):
+    """Pairs each distinct failure entry with a failed test of its own. Returns
+    the indexes of the tests that have one, and the entries left without.
+
+    Title and spec file name must agree. Tests in different describe blocks or
+    directories can share both, so entries that also name the describe path and
+    directory choose first; one the model worded differently then takes a test
+    that is still free. Entries are distinct when the formatter, which merges
+    those with the same test, suite and spec_file, would show them separately."""
+    entries = list(dict.fromkeys((f.get("test"), f.get("suite"), f.get("spec_file"))
+                                 for f in report.get("failures") or []))
+    matched = set()
+    for by_suite, by_path in ((True, True), (True, False), (False, True), (False, False)):
+        unmatched = []
+        for entry in entries:
+            test, suite, spec_file = entry
+            for i, (path, spec) in enumerate(tests):
+                if (i not in matched and test == spec.get("title")
+                        and spec_name(spec_file) == spec_name(spec.get("file"))
+                        and (not by_suite or describe_path(suite) == describe_path(path))
+                        and (not by_path or same_path(spec_file, spec.get("file")))):
+                    matched.add(i)
+                    break
+            else:
+                unmatched.append(entry)
+        entries = unmatched
+    return matched, entries
+
+
+def label(path, spec):
+    return f"{spec_name(spec.get('file'))}: " + (f"{path} > " if path else "") + str(spec.get("title"))
 
 
 def validate(report, results):
@@ -85,47 +128,38 @@ def validate(report, results):
     if want["skipped"] > 0 and not isinstance(report.get("skipped_analysis"), dict):
         problems.append("json-results.json has skipped tests but skipped_analysis is null")
 
-    # Every failed test must be listed. A test is matched by title and spec file
-    # name, which tests in different describe blocks or directories can share,
-    # so such a key must be listed as often as it failed. The formatter merges
-    # entries with the same test, suite and spec_file into one, so only
-    # distinct ones count.
-    failures = report.get("failures") or []
-    failed = Counter((spec.get("title"), spec_name(spec.get("file")))
-                     for spec in failed_specs(results))
-    listed = defaultdict(set)
-    for f in failures:
-        listed[(f.get("test"), spec_name(f.get("spec_file")))].add(
-            (f.get("test"), f.get("suite"), f.get("spec_file")))
-    covered = sum(min(len(listed[key]), n) for key, n in failed.items())
-    missing = [(key, n, len(listed[key])) for key, n in failed.items() if len(listed[key]) < n]
-    unknown = [key for key in listed if key not in failed]
+    tests = failed_tests(results)
+    errors = top_level_errors(results)
+    matched, others = match(report, tests)
 
-    # A globalSetup or config error fails the run before any test exists to
-    # count, so it is only in the top-level errors, and the skill reports it as
-    # a failure that names no failed test: one such entry per error.
-    errors = len(results.get("errors") or [])
-    if errors and not failures:
-        problems.append(f"json-results.json has {errors} top-level error(s) but failures is empty")
-    extra = sum(len(listed[key]) for key in unknown)
-    if extra > errors:
-        problems.append(f"failures lists {extra} test(s) that did not fail, json-results.json "
-                        f"has {errors} top-level error(s): "
-                        + "; ".join(f"{file}: {title}" for title, file in unknown[:5]))
+    # An entry that matches no failed test can only be a top-level error, which
+    # has no name to compare: there must be one entry per error. One with the
+    # name of a failed test is that test listed again, not an error.
+    names = {(spec.get("title"), spec_name(spec.get("file"))) for _, spec in tests}
+    repeated = [e for e in others if (e[0], spec_name(e[2])) in names]
+    if repeated or len(others) > len(errors):
+        problems.append(f"failures lists {len(others)} test(s) that did not fail, json-results.json "
+                        f"has {len(errors)} top-level error(s): "
+                        + "; ".join(f"{spec_name(file)}: {suite} > {test}" if suite
+                                    else f"{spec_name(file)}: {test}"
+                                    for test, suite, file in others[:5]))
 
-    # Past its 20-failure budget the skill stops, and truncated_count must
-    # account for each failed test it left out.
-    if report.get("truncated") is True:
-        total = sum(failed.values())
-        left_out = report.get("truncated_count") or 0
-        if covered + left_out != total:
-            problems.append(f"failures lists {covered} failed test(s) and truncated_count says "
-                            f"{left_out} more, json-results.json has {total}")
-    elif missing:
-        problems.append(
-            f"failures omits {sum(n - got for _, n, got in missing)} failed test(s): "
-            + "; ".join(f"{file}: {title}" + (f" (listed {got} of {n})" if n > 1 else "")
-                        for (title, file), n, got in missing[:5]))
+    # The budget covers the errors first, then the tests in report order. All
+    # within it must be listed, and truncated_count must account for the rest.
+    due_errors = min(len(errors), BUDGET)
+    due_tests = tests[:BUDGET - due_errors]
+    missing = [test for i, test in enumerate(due_tests) if i not in matched]
+    if len(others) < due_errors:
+        problems.append(f"failures lists {len(others)} of {due_errors} top-level error(s)")
+    if missing:
+        problems.append(f"failures omits {len(missing)} of the first {len(due_tests)} failed test(s): "
+                        + "; ".join(label(*test) for test in missing[:5]))
+    total = len(errors) + len(tests)
+    covered = len(others) + len(matched)
+    left_out = (report.get("truncated_count") or 0) if report.get("truncated") is True else 0
+    if not problems and covered + left_out != total:
+        problems.append(f"failures lists {covered} failure(s) and truncated_count says {left_out} "
+                        f"more, json-results.json has {total}")
     return problems
 
 
@@ -154,30 +188,16 @@ def prepare(report, results):
 
 
 def unanalysed(report, results):
-    """The failed tests the report leaves out, in report order. Tests that share
-    a title and spec file name are told apart by describe path, so one the
-    skill never reached keeps its name even when another with the same title
-    was analysed."""
-    tests = list({id(spec): (path, spec) for path, spec in failed_tests(results)}.values())
-    by_key = defaultdict(list)
-    for path, spec in tests:
-        by_key[(spec.get("title"), spec_name(spec.get("file")))].append((path, spec))
-    named = defaultdict(set)
-    for f in report.get("failures") or []:
-        named[(f.get("test"), spec_name(f.get("spec_file")))].add(describe_path(f.get("suite")))
-
-    left_out = set()
-    for key, entries in by_key.items():
-        paths = named[key]
-        count = len(entries) - min(len(entries), len(paths))
-        # Leave out first the ones the report does not name by describe path;
-        # one it worded differently still counts as listed.
-        order = ([e for e in entries if describe_path(e[0]) not in paths]
-                 + [e for e in entries if describe_path(e[0]) in paths])
-        left_out.update(id(spec) for _, spec in order[:count])
-    return [{"test": spec.get("title"), "suite": path, "spec_file": slash(spec.get("file")),
-             "line": spec.get("line")}
-            for path, spec in tests if id(spec) in left_out]
+    """The failures the report leaves out, in report order: top-level errors,
+    then failed tests."""
+    tests = failed_tests(results)
+    matched, others = match(report, tests)
+    errors = [{"test": f"Top-level error {i}: {message.strip().partition(chr(10))[0]}",
+               "suite": "", "spec_file": "", "line": None}
+              for i, message in enumerate(top_level_errors(results), 1) if i > len(others)]
+    return errors + [{"test": spec.get("title"), "suite": path,
+                      "spec_file": slash(spec.get("file")), "line": spec.get("line")}
+                     for i, (path, spec) in enumerate(tests) if i not in matched]
 
 
 def main(argv):
