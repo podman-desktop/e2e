@@ -38,22 +38,27 @@ Slack:
 - `summary.duration_s` matches `stats.duration` (ms → s, ±0.02);
 - `failures` lists every failed test, counted as the skill's Step 1 counts them:
   a spec that failed for good in at least one Playwright project (a project that
-  passed on a retry does not count), once however many projects it failed in;
+  passed on a retry does not count, a `test.fail()` test that passed does), once
+  however many projects it failed in;
 - each entry stands for a failed test of its own, matched by title and spec file
   name, then by describe path and directory when tests share those. An entry
-  with no failed test left to match is rejected;
+  with no failed test left to match, or that names a test that did not fail, is
+  rejected;
 - every top-level error in `json-results.json` (`globalSetup`, a spec file that
   does not load, a teardown) has an entry too, whether or not tests failed. The
-  check counts these entries; it cannot tell which error each one describes;
+  same message from two files is two errors. The check counts these entries; it
+  cannot tell which error each one describes;
 - only what is past the skill's 20-failure budget may be left out (the errors
   count first, then the tests in report order), and `truncated_count` accounts
   for each one;
-- `skipped_analysis` is present when `skipped > 0`.
+- `skipped_analysis` is present when `skipped > 0`, and its `total_skipped` and
+  the sum of its three kinds equal `skipped`.
 
 Then it removes the null fields that the schema requires and the skill omits,
-and adds the run's start time and, when the skill hit its 20-failure budget, the
-failures it never reached (from `json-results.json`, listed without a
-verdict). `post.sh` passes the result to the skill's
+and `platform.ci_url`, which only the model vouches for (the digest links the
+run from `ARTIFACTS_URL`). It adds the run's start time and, when the skill hit
+its 20-failure budget, the failures it never reached (from `json-results.json`,
+listed without a verdict). `post.sh` passes the result to the skill's
 `scripts/slack_formatter.py --split-chars 3500`, which writes every failure,
 nothing left out, to `$OUTPUT_DIR/digest.json` (`{"parts": [...]}`).
 
@@ -65,6 +70,11 @@ backend from `PIPELINE_NAME`.
 
 ## Pipeline wiring
 
+A pipelineTask timeout also counts scheduling and the volume attach (6 minutes
+in one run), and it fails the PipelineRun whatever `onError` says. So the
+timeouts below are well above the limits the tasks keep themselves: 12m for the
+agent, 90 s for Slack.
+
 The evaluation runs as the generic `run-agent` Task with this image. Slack
 delivery is a separate TaskRun that gets the digest (read-only) and the
 webhook, but never the model key or the results. The two Tasks share only the
@@ -75,7 +85,7 @@ no Tekton results:
 ```yaml
 - name: evaluate-results
   runAfter: [podman-desktop-runner]
-  timeout: 15m
+  timeout: 25m
   # Makes Tekton resolve the result used in subPath below.
   when:
   - {input: $(tasks.correlate.results.workspace-resources-path), operator: notin, values: [""]}
@@ -109,7 +119,7 @@ no Tekton results:
 
 - name: post-evaluation-to-slack
   runAfter: [evaluate-results]
-  timeout: 3m
+  timeout: 10m
   # Makes Tekton resolve the result used in subPath below.
   when:
   - {input: $(tasks.correlate.results.workspace-resources-path), operator: notin, values: [""]}

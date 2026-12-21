@@ -13,7 +13,6 @@ import sys
 
 # What the skill's Step 1 lists, counted the same way here: each top-level error,
 # then each failed test. It analyses the first BUDGET of them.
-FAILED_RESULTS = {"failed", "timedOut", "interrupted"}
 BUDGET = 20
 DURATION_TOLERANCE_S = 0.02
 MAX_UNANALYSED = 500
@@ -35,42 +34,50 @@ def same_path(a, b):
     return a.endswith(b) or b.endswith(a)
 
 
-def describe_path(text):
-    """A describe path with its whitespace collapsed: the report's copy is
-    written by the model, which may not keep a trailing space."""
+def words(text):
+    """A test title or describe path with its whitespace collapsed: the report's
+    copy is written by the model, which may not keep a trailing space."""
     return " ".join(str(text or "").split())
 
 
-def failed_tests(results):
-    """(describe path, spec) for each failed test, in report order. The path is
-    built as in the skill's Step 1: the outermost suite is the spec file and is
-    left out.
+def test_name(title, path):
+    """What names a test in the report: its title and spec file name."""
+    return words(title), spec_name(path)
 
-    A spec holds one test per Playwright project, each with its final outcome:
-    one that passed on a retry is "flaky", not "unexpected". A spec that failed
-    in several projects is one failure: a report entry has no project, and the
-    formatter would merge the entries."""
-    out = []
 
+def all_specs(results):
+    """(describe path, spec) for each test, in report order. The path is built
+    as in the skill's Step 1: the outermost suite is the spec file and is left
+    out."""
     def walk(suites, path, depth):
         for suite in suites or []:
             title = suite.get("title", "")
             current = path if depth == 0 else (f"{path} > {title}" if path else title)
             for spec in suite.get("specs") or []:
-                if any(r.get("status") in FAILED_RESULTS
-                       for test in spec.get("tests") or [] if test.get("status") == "unexpected"
-                       for r in test.get("results") or []):
-                    out.append((current, spec))
-            walk(suite.get("suites"), current, depth + 1)
+                yield current, spec
+            yield from walk(suite.get("suites"), current, depth + 1)
 
-    walk(results.get("suites"), "", 0)
-    return out
+    return list(walk(results.get("suites"), "", 0))
+
+
+def failed_tests(results):
+    """(describe path, spec) for each failed test, in report order.
+
+    A spec holds one test per Playwright project, each with its final outcome:
+    one that passed on a retry is "flaky", and a test.fail() test that passed is
+    "unexpected" although no result failed. A spec that failed in several
+    projects is one failure: a report entry has no project, and the formatter
+    would merge the entries."""
+    return [(path, spec) for path, spec in all_specs(results)
+            if any(test.get("status") == "unexpected" for test in spec.get("tests") or [])]
 
 
 def top_level_errors(results):
-    """The messages of the errors outside any test (globalSetup, a spec file
-    that does not load, a teardown), each once."""
-    return list(dict.fromkeys(str(e.get("message") or e.get("value") or "")
+    """(message, file) for each error outside any test (globalSetup, a spec file
+    that does not load, a teardown), each once. One broken helper gives every
+    spec file that imports it the same message, so the file counts too."""
+    return list(dict.fromkeys((str(e.get("message") or e.get("value") or ""),
+                               slash((e.get("location") or {}).get("file")))
                               for e in results.get("errors") or []))
 
 
@@ -91,9 +98,9 @@ def match(report, tests):
         for entry in entries:
             test, suite, spec_file = entry
             for i, (path, spec) in enumerate(tests):
-                if (i not in matched and test == spec.get("title")
-                        and spec_name(spec_file) == spec_name(spec.get("file"))
-                        and (not by_suite or describe_path(suite) == describe_path(path))
+                if (i not in matched
+                        and test_name(test, spec_file) == test_name(spec.get("title"), spec.get("file"))
+                        and (not by_suite or words(suite) == words(path))
                         and (not by_path or same_path(spec_file, spec.get("file")))):
                     matched.add(i)
                     break
@@ -125,7 +132,13 @@ def validate(report, results):
             or abs(duration - stats.get("duration", 0) / 1000) > DURATION_TOLERANCE_S):
         problems.append(f"summary.duration_s is {duration}, json-results.json says "
                         f"{stats.get('duration', 0) / 1000}")
-    if want["skipped"] > 0 and not isinstance(report.get("skipped_analysis"), dict):
+    skips = report.get("skipped_analysis")
+    if isinstance(skips, dict):
+        kinds = sum(skips.get(kind) or 0 for kind in ("by_design", "cascade", "unresolved"))
+        if not skips.get("total_skipped") == kinds == want["skipped"]:
+            problems.append(f"skipped_analysis has total_skipped {skips.get('total_skipped')} and kinds that add "
+                            f"up to {kinds}, json-results.json says {want['skipped']}")
+    elif want["skipped"] > 0:
         problems.append("json-results.json has skipped tests but skipped_analysis is null")
 
     tests = failed_tests(results)
@@ -134,10 +147,10 @@ def validate(report, results):
 
     # An entry that matches no failed test can only be a top-level error, which
     # has no name to compare: there must be one entry per error. One with the
-    # name of a failed test is that test listed again, not an error.
-    names = {(spec.get("title"), spec_name(spec.get("file"))) for _, spec in tests}
-    repeated = [e for e in others if (e[0], spec_name(e[2])) in names]
-    if repeated or len(others) > len(errors):
+    # name of a test in this run is that test, listed again or listed although
+    # it did not fail, and not an error.
+    names = {test_name(spec.get("title"), spec.get("file")) for _, spec in all_specs(results)}
+    if len(others) > len(errors) or any(test_name(test, file) in names for test, _, file in others):
         problems.append(f"failures lists {len(others)} test(s) that did not fail, json-results.json "
                         f"has {len(errors)} top-level error(s): "
                         + "; ".join(f"{spec_name(file)}: {suite} > {test}" if suite
@@ -165,13 +178,15 @@ def validate(report, results):
 
 def prepare(report, results):
     """The report as the formatter takes it. The schema needs every key, and the
-    skill's convention is to omit unknown ones. From the results, which are
+    skill's convention is to omit unknown ones. ci_url goes too: the model wrote
+    it, and the digest links the run from ARTIFACTS_URL. From the results, which are
     ground truth: when the run started and, past the failure budget, the failed
     tests the skill never reached, so the digest can still name them."""
     out = dict(report)
     if out.get("skipped_analysis") is None:
         out.pop("skipped_analysis", None)
-    platform = {k: v for k, v in (out.get("platform") or {}).items() if v is not None}
+    platform = {k: v for k, v in (out.get("platform") or {}).items()
+                if v is not None and k != "ci_url"}
     if platform:
         out["platform"] = platform
     else:
@@ -193,8 +208,8 @@ def unanalysed(report, results):
     tests = failed_tests(results)
     matched, others = match(report, tests)
     errors = [{"test": f"Top-level error {i}: {message.strip().partition(chr(10))[0]}",
-               "suite": "", "spec_file": "", "line": None}
-              for i, message in enumerate(top_level_errors(results), 1) if i > len(others)]
+               "suite": "", "spec_file": file, "line": None}
+              for i, (message, file) in enumerate(top_level_errors(results), 1) if i > len(others)]
     return errors + [{"test": spec.get("title"), "suite": path,
                       "spec_file": slash(spec.get("file")), "line": spec.get("line")}
                      for i, (path, spec) in enumerate(tests) if i not in matched]
