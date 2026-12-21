@@ -83,18 +83,19 @@ def error_context(attachments):
     return None
 
 # Errors outside any test: globalSetup, a spec file that does not load, a
-# teardown. They are in no suite and in no stats count.
+# teardown. They are in no suite and in no stats count. One broken helper gives
+# every spec file that imports it the same message, so tell them apart by file.
 root = slash(data.get('config', {}).get('rootDir')) + '/'
-messages = []
+seen = []
 for e in data.get('errors', []):
     raw = str(e.get('message') or e.get('value') or '')
-    if raw in messages:
-        continue
-    messages.append(raw)
-    msg = ANSI.sub('', raw).strip()
     loc = e.get('location') or {}
+    if (raw, loc.get('file')) in seen:
+        continue
+    seen.append((raw, loc.get('file')))
+    msg = ANSI.sub('', raw).strip()
     print(json.dumps({
-        'test': 'Top-level error ' + str(len(messages)), 'suite': '',
+        'test': 'Top-level error ' + str(len(seen)), 'suite': '',
         'spec_file': slash(loc.get('file')).removeprefix(root), 'line': loc.get('line'),
         'status': 'failed',
         'error': msg.split(chr(10))[0][:300],
@@ -117,21 +118,22 @@ def find_failures(suites, path='', depth=0):
             # the final outcome, and a project that passed on a retry is
             # 'flaky' even though it has a failed result too.
             # An unexpected test does not always have a result with status
-            # 'failed': a test that ran out of time reports 'timedOut', and one
-            # abandoned after maxFailures reports 'interrupted'. Matching only
-            # 'failed' would drop those tests, leaving a digest that counts
-            # failures it cannot list.
+            # 'failed': a test that ran out of time reports 'timedOut', one
+            # abandoned after maxFailures 'interrupted', and a test.fail() test
+            # that passed 'passed'. Matching only 'failed' would drop those
+            # tests, leaving a digest that counts failures it cannot list. A
+            # serial block can skip a retry, which says nothing about the test.
             bad = [r for test in spec.get('tests', []) if test.get('status') == 'unexpected'
-                   for r in test.get('results', [])
-                   if r.get('status') in ('failed', 'timedOut', 'interrupted')]
+                   for r in test.get('results', []) if r.get('status') != 'skipped']
             if not bad:
                 continue
             last = bad[-1]
-            msg = ANSI.sub('', last.get('error', {}).get('message', ''))
+            passed = last.get('status') == 'passed'
+            msg = 'Expected to fail, but passed' if passed else ANSI.sub('', last.get('error', {}).get('message', ''))
             print(json.dumps({
                 'test': spec.get('title'), 'suite': current,
                 'spec_file': slash(spec.get('file')), 'line': spec.get('line'),
-                'status': last.get('status'),
+                'status': 'failed' if passed else last.get('status'),
                 'error': msg.split(chr(10))[0][:300],
                 'error_full': msg[:800],
                 'workerIndex': last.get('workerIndex'),
@@ -235,7 +237,7 @@ Output **only** a single valid JSON object. No markdown fences, no preamble. Mus
   "failures": [
     {
       "test": "Test name from spec.title",
-      "suite": "describe block title",
+      "suite": "Describe path as Step 1 prints it: outer > inner",
       "spec_file": "tests/playwright/src/specs/example.spec.ts",
       "line": 298,
       "duration_ms": 10006,
@@ -280,7 +282,8 @@ Output **only** a single valid JSON object. No markdown fences, no preamble. Mus
 ### Field requirements
 
 - `failures[].error`: First line of error.message only, ANSI escapes stripped — not the full stack trace
-- `failures[].suite`: The `describe` title only. The outermost Playwright suite
+- `failures[].suite`: The `describe` path exactly as Step 1 prints it, with every
+  level of nested blocks (`outer > inner`). The outermost Playwright suite
   is the spec file path, which `spec_file` already carries — repeating it here
   makes the Slack line read `tests\playwright\...spec.ts > Network smoke tests`.
 - `failures[].spec_file`: Repo-relative path with forward slashes, even when the

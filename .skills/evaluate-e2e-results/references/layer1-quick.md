@@ -30,6 +30,7 @@ Apply these before reading error-context.md. Match against `result.error.message
 | the same, but failing on every retry (`attempts > 1`) | `unknown` | `uncertain` | An element that never appears in three independent runs is not slow; the timeout length says nothing here |
 | `expect(locator).toBeVisible() failed` with timeout > 30s | `regression` | `likely` | Long timeout — element probably never renders |
 | `expect(locator).toHaveText()` actual vs expected mismatch | `regression` | `likely` | App produces different text than expected |
+| `Expected to fail, but passed` | `test_bug` | `likely` | The test is marked `test.fail()` and now passes: the bug it tracks looks fixed, so the marker should go |
 | `strict mode violation: ... resolved to N elements` | `test_bug` | `likely` | Locator is too broad |
 | `intercepts pointer events` | `flaky` | `likely` | Modal or overlay blocking — timing issue |
 | `Test timeout of N ms exceeded` + `Target page closed` | `flaky` | `likely` | Operation exceeded overall test timeout |
