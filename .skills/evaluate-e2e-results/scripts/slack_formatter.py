@@ -464,17 +464,16 @@ class Digest:
         s = self.summary
         passed, flaky, skipped, total = (s.get(k, 0) or 0 for k in ("passed", "flaky", "skipped", "total"))
         skipped_analysis = self.data.get("skipped_analysis") or {}
-        cascade = skipped_analysis.get("cascade", 0)
-        by_design = skipped_analysis.get("by_design", 0)
+        # Unexplained skips are coverage nobody can vouch for, so they are never
+        # folded into "by design"; without an analysis the kinds are unknown.
+        kinds = [(skipped_analysis.get(key) or 0, label) for key, label in
+                 (("by_design", "by design"), ("cascade", "cascaded"), ("unresolved", "unexplained"))]
 
         skip_detail = ""
-        if skipped:
-            if cascade and by_design:
-                skip_detail = f" ({by_design} by design, {cascade} cascaded)"
-            elif cascade:
-                skip_detail = f" ({cascade} cascaded)"
-            else:
-                skip_detail = " (all by design)"
+        if skipped and kinds[0][0] == skipped:
+            skip_detail = " (all by design)"
+        elif skipped and any(n for n, _ in kinds):
+            skip_detail = " (" + ", ".join(f"{n} {label}" for n, label in kinds if n) + ")"
 
         parts = [f"✅ {passed} passed", f"❌ {self.failed} failed"]
         if flaky:
