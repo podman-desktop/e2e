@@ -3,7 +3,7 @@ run-name: PD E2E Podman ${{ inputs.podman_version || 'latest' }} Kubernetes
 
 on:
   schedule:
-    - cron:  '0 0 * * 1,4'
+    - cron: '0 0 * * 1,4'
   workflow_dispatch:
     inputs:
       repo_branch:
@@ -49,7 +49,23 @@ on:
         type: string
 
 jobs:
+  holiday_check:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        run: |
+          today=$(date -u +%Y%m%d)
+          if [[ "$GITHUB_EVENT_NAME" == schedule && "$today" -ge 20261224 && "$today" -le 20270102 ]]; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+
   windows:
+    needs: holiday_check
+    if: needs.holiday_check.outputs.run == 'true'
     timeout-minutes: 180
     runs-on: ubuntu-latest
     permissions:
