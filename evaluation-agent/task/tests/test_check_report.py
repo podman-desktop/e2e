@@ -297,6 +297,18 @@ class Prepare(unittest.TestCase):
         self.assertEqual(out["platform"], {"os": "linux"})
         self.assertNotIn("SAFE TO RELEASE", "\n".join(format_digest(out)["parts"]))
 
+    def test_skip_breakdown_in_the_digest(self):
+        res = results([file_suite(specs=[spec("A fails", False)])], skipped=10)
+        cases = {(10, 0, 0): "10 skipped (all by design)", (0, 0, 10): "10 skipped (10 unexplained)",
+                 (4, 0, 6): "10 skipped (4 by design, 6 unexplained)",
+                 (3, 5, 2): "10 skipped (3 by design, 5 cascaded, 2 unexplained)"}
+        for (by_design, cascade, unresolved), text in cases.items():
+            with self.subTest(text):
+                rep = report(res, [failure("A fails")], skipped_analysis={
+                    "total_skipped": 10, "by_design": by_design, "cascade": cascade, "unresolved": unresolved})
+                self.assertEqual(check_report.validate(rep, res), [])
+                self.assertIn(text + "   ", "\n".join(format_digest(check_report.prepare(rep, res))["parts"]))
+
     def test_truncated_lists_left_out_tests(self):
         out = check_report.prepare(report(MANY, [failure(f"T{i}") for i in range(20)], 1), MANY)
         self.assertEqual(out["unanalysed"],
