@@ -1,0 +1,7 @@
+# Used explicitly with the repository-root build context by the Makefile.
+*
+!.skills/evaluate-e2e-results
+!evaluation-agent/task
+evaluation-agent/task/tests
+**/__pycache__
+**/*.pyc
