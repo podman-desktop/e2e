@@ -3,7 +3,10 @@ run-name: PD E2E Windows WSL - Podman ${{ inputs.podman_version || 'latest + nig
 
 on:
   schedule:
-    - cron: '0 2 * * *'
+    # Pause scheduled runs from December 24 through January 2 (UTC).
+    - cron: '0 2 * 2-11 *'
+    - cron: '0 2 1-23 12 *'
+    - cron: '0 2 3-31 1 *'
   workflow_dispatch:
     inputs:
       repo_branch:
