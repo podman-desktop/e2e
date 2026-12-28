@@ -5,7 +5,7 @@
 ###################################
 
 # Versions variables
-nodeVersion="v24.21.0"
+nodeVersion=""
 gitVersion="2.42.0"
 pnpmVersion="12"
 
@@ -190,6 +190,7 @@ download_app() {
 
 # node installation
 if ! command -v node &> /dev/null; then
+    [ -n "$nodeVersion" ] || nodeVersion=$(resolve_node_version "$fork" "$branch" "$repo") || exit 1
     # architecture in [arm64, x86_64]
     # node arch strings in [arm64, x64]
     nodeArch=""

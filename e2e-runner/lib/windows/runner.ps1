@@ -56,7 +56,7 @@ param(
     [Parameter(HelpMessage = 'Print all script parameters, default is 0/false')]
     $debugScript = '0',
     [Parameter(HelpMessage = 'Node.js version to install (e.g. v24.21.0)')]
-    [string]$nodeVersion = "v24.21.0",
+    [string]$nodeVersion = "",
     [Parameter(HelpMessage = 'pnpm version to install (e.g. 12)')]
     [string]$pnpmVersion = "12"
 )
@@ -240,6 +240,18 @@ if (-not (Test-Path -Path "$toolsInstallDir\vc_redist.x64.exe" -PathType Contain
 if (-not (Command-Exists "node -v")) {
     # Download and install the latest version of Node.js
     write-host "Installing node"
+    if (-not $nodeVersion) {
+        try {
+            $nvmBranch = if ($branch) { $branch } else { "HEAD" }
+            $major = (Invoke-RestMethod -Uri "https://raw.githubusercontent.com/$fork/$repo/$nvmBranch/.nvmrc").ToString().Trim()
+            $shasums = Invoke-RestMethod -Uri "https://nodejs.org/dist/latest-v$major.x/SHASUMS256.txt"
+            if ($shasums -notmatch 'node-(v\d+\.\d+\.\d+)') { throw "Could not resolve latest Node.js v$major.x" }
+            $nodeVersion = $Matches[1]
+        } catch {
+            Cleanup-Environment
+            throw
+        }
+    }
     # $nodeVersion = (Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json' | Sort-Object -Property version -Descending)[0].version
     if (-not (Test-Path -Path "$toolsInstallDir\node-$nodeVersion-win-x64" -PathType Container)) {
         Invoke-WebRequest -Uri "https://nodejs.org/dist/$nodeVersion/node-$nodeVersion-win-x64.zip" -OutFile "$toolsInstallDir\nodejs.zip"
