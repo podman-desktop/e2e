@@ -28,8 +28,9 @@ Environment variables (substitute for CLI args):
 
 Optional input keys besides the skill's output, added by a post-processing step:
   run_started  — ISO 8601 start time of the test run
-  unanalysed   — [{test, spec_file, line}]: failed tests the evaluator did not
-                 reach (over its failure budget), listed without a verdict
+  unanalysed   — [{test, suite, spec_file, line}]: failed tests the evaluator
+                 did not reach (over its failure budget), listed without a
+                 verdict; suite is optional
 """
 import argparse
 import json
@@ -340,15 +341,25 @@ class Digest:
         self.backend = BACKEND_TOKENS.get(provider.lower(), provider) or name_backend
 
     def _unanalysed(self, entries: list) -> list[dict]:
-        """Failed tests the evaluator never reached, minus any it did report."""
-        seen = {(f.get("test"), os.path.basename(f.get("spec_file") or "")) for f in self.failures}
+        """Failed tests the evaluator never reached, minus any it did report.
+
+        An entry with a `suite` is matched on its describe path too: two
+        describe blocks in one file can hold tests of the same title, and only
+        one of them may have been analysed. An entry without one falls back to
+        title and file name.
+        """
+        def key(f: dict, with_suite: bool) -> tuple:
+            short = (f.get("test"), os.path.basename(f.get("spec_file") or ""))
+            return short + (" ".join(str(f.get("suite") or "").split()),) if with_suite else short
+
+        seen = {key(f, w) for f in self.failures for w in (True, False)}
         out = []
         for e in entries:
             if not isinstance(e, dict):
                 continue
-            key = (e.get("test"), os.path.basename(e.get("spec_file") or ""))
-            if key not in seen:
-                seen.add(key)
+            k = key(e, "suite" in e)
+            if k not in seen:
+                seen.add(k)
                 out.append(e)
         return out
 
@@ -453,17 +464,16 @@ class Digest:
         s = self.summary
         passed, flaky, skipped, total = (s.get(k, 0) or 0 for k in ("passed", "flaky", "skipped", "total"))
         skipped_analysis = self.data.get("skipped_analysis") or {}
-        cascade = skipped_analysis.get("cascade", 0)
-        by_design = skipped_analysis.get("by_design", 0)
+        # Unexplained skips are coverage nobody can vouch for, so they are never
+        # folded into "by design"; without an analysis the kinds are unknown.
+        kinds = [(skipped_analysis.get(key) or 0, label) for key, label in
+                 (("by_design", "by design"), ("cascade", "cascaded"), ("unresolved", "unexplained"))]
 
         skip_detail = ""
-        if skipped:
-            if cascade and by_design:
-                skip_detail = f" ({by_design} by design, {cascade} cascaded)"
-            elif cascade:
-                skip_detail = f" ({cascade} cascaded)"
-            else:
-                skip_detail = " (all by design)"
+        if skipped and kinds[0][0] == skipped:
+            skip_detail = " (all by design)"
+        elif skipped and any(n for n, _ in kinds):
+            skip_detail = " (" + ", ".join(f"{n} {label}" for n, label in kinds if n) + ")"
 
         parts = [f"✅ {passed} passed", f"❌ {self.failed} failed"]
         if flaky:
