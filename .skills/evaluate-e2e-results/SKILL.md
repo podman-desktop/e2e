@@ -47,7 +47,7 @@ test.
 ## Step 1: Parse json-results.json
 
 The file can be 2MB+, so never read it directly — this command extracts the
-summary and one record per failing test:
+summary, then one record per top-level error and one per failing test:
 
 ```bash
 python3 -c "
@@ -82,6 +82,27 @@ def error_context(attachments):
             return RD + '/' + '/'.join(slash(a['path']).split('/')[-2:])
     return None
 
+# Errors outside any test: globalSetup, a spec file that does not load, a
+# teardown. They are in no suite and in no stats count. One broken helper gives
+# every spec file that imports it the same message, so tell them apart by file.
+root = slash(data.get('config', {}).get('rootDir')) + '/'
+seen = []
+for e in data.get('errors', []):
+    raw = str(e.get('message') or e.get('value') or '')
+    loc = e.get('location') or {}
+    if (raw, loc.get('file')) in seen:
+        continue
+    seen.append((raw, loc.get('file')))
+    msg = ANSI.sub('', raw).strip()
+    print(json.dumps({
+        'test': 'Top-level error ' + str(len(seen)), 'suite': '',
+        'spec_file': slash(loc.get('file')).removeprefix(root), 'line': loc.get('line'),
+        'status': 'failed',
+        'error': msg.split(chr(10))[0][:300],
+        'error_full': msg[:800],
+        'workerIndex': -1, 'duration_ms': None, 'attempts': 1, 'error_context': None,
+    }, indent=2))
+
 def find_failures(suites, path='', depth=0):
     for suite in suites:
         # The outermost suite title is the spec file path, which spec_file
@@ -89,39 +110,40 @@ def find_failures(suites, path='', depth=0):
         title = suite.get('title', '')
         current = path if depth == 0 else ((path + ' > ' + title) if path else title)
         for spec in suite.get('specs', []):
-            if spec.get('ok', True):
+            # A spec holds one test per Playwright project, and each test one
+            # result per retry attempt. They are the same failure, so emit ONE
+            # record and carry the attempt count — reporting each separately
+            # would list the same test several times in the digest.
+            # Only the projects that failed for good count: 'unexpected' is
+            # the final outcome, and a project that passed on a retry is
+            # 'flaky' even though it has a failed result too.
+            # An unexpected test does not always have a result with status
+            # 'failed': a test that ran out of time reports 'timedOut', one
+            # abandoned after maxFailures 'interrupted', and a test.fail() test
+            # that passed 'passed'. Matching only 'failed' would drop those
+            # tests, leaving a digest that counts failures it cannot list. A
+            # serial block can skip a retry, which says nothing about the test.
+            bad = [r for test in spec.get('tests', []) if test.get('status') == 'unexpected'
+                   for r in test.get('results', []) if r.get('status') != 'skipped']
+            if not bad:
                 continue
-            for test in spec.get('tests', []):
-                # Playwright appends one result per retry attempt. They are
-                # the same failure, so emit ONE record and carry the attempt
-                # count — reporting each attempt separately would list the
-                # same test two or three times in the digest.
-                # A test Playwright counted as unexpected does not always have
-                # a result with status 'failed': a test that ran out of time
-                # reports 'timedOut', and one abandoned after maxFailures
-                # reports 'interrupted'. Matching only 'failed' would drop
-                # those tests, leaving a digest that counts failures it cannot
-                # list.
-                bad = [r for r in test.get('results', [])
-                       if r.get('status') in ('failed', 'timedOut', 'interrupted')]
-                if not bad:
-                    continue
-                last = bad[-1]
-                msg = ANSI.sub('', last.get('error', {}).get('message', ''))
-                print(json.dumps({
-                    'test': spec.get('title'), 'suite': current,
-                    'spec_file': slash(spec.get('file')), 'line': spec.get('line'),
-                    'status': last.get('status'),
-                    'error': msg.split(chr(10))[0][:300],
-                    'error_full': msg[:800],
-                    'workerIndex': last.get('workerIndex'),
-                    # start_time + duration_ms locate this test inside its
-                    # worker's trace, which also holds the tests around it.
-                    'start_time': last.get('startTime'),
-                    'duration_ms': last.get('duration'),
-                    'attempts': len(bad),
-                    'error_context': error_context(last.get('attachments', [])),
-                }, indent=2))
+            last = bad[-1]
+            passed = last.get('status') == 'passed'
+            msg = 'Expected to fail, but passed' if passed else ANSI.sub('', last.get('error', {}).get('message', ''))
+            print(json.dumps({
+                'test': spec.get('title'), 'suite': current,
+                'spec_file': slash(spec.get('file')), 'line': spec.get('line'),
+                'status': 'failed' if passed else last.get('status'),
+                'error': msg.split(chr(10))[0][:300],
+                'error_full': msg[:800],
+                'workerIndex': last.get('workerIndex'),
+                # start_time + duration_ms locate this test inside its
+                # worker's trace, which also holds the tests around it.
+                'start_time': last.get('startTime'),
+                'duration_ms': last.get('duration'),
+                'attempts': len(bad),
+                'error_context': error_context(last.get('attachments', [])),
+            }, indent=2))
         find_failures(suite.get('suites', []), current, depth + 1)
 
 find_failures(data.get('suites', []))
@@ -131,31 +153,24 @@ find_failures(data.get('suites', []))
 The `summary` block it prints goes straight into the output — don't recompute
 it by hand.
 
-If `stats.unexpected == 0`, check the report's top-level errors before calling
-the run clean:
+**Report every record as one entry in `failures`**, copying `test`, `suite` and
+`spec_file` as printed: the caller matches entries to the results by them.
 
-```bash
-python3 -c "
-import json, os
-data = json.load(open(os.environ['RESULTS_DIR'] + '/json-results.json'))
-print(json.dumps(data.get('errors', []), indent=2)[:2000])
-"
-```
-
-A config or `globalSetup` failure lands there and nowhere else, because it
-happens before any test exists to be counted — so the stats can read zero
-failures while the run never actually tested anything. The array is empty on a
-healthy run, which makes anything in it signal. Report those errors as
-`failures` (see `references/layer2-logs.md`) rather than sending an all-clear.
-Only when it is empty should you skip to Step 3 (skipped analysis) and output
-an empty `failures` array.
+That includes each `Top-level error N`, whether or not tests failed too. A
+config or `globalSetup` failure lands there and nowhere else, because it happens
+before any test exists to be counted — so the stats can read zero failures while
+the run never actually tested anything. A healthy run has none, which makes any
+of them signal (see `references/layer2-logs.md`). Only when no record is printed
+should you skip to Step 3 (skipped analysis) and output an empty `failures`
+array.
 
 Two things the command handles that are easy to get wrong by hand: Playwright
 colours its error messages with ANSI escapes, which turn into `[2m[31m` litter
 in Slack if not stripped, and Windows runners emit `\` paths that break both
 path matching and readability.
 
-**One entry per failing test** — never one per retry attempt. A test that failed
+**One entry per failing test** — never one per retry attempt or per Playwright
+project. A test that failed
 on every retry is a single failure with `attempts: 3`, and that repetition is
 evidence the failure is deterministic rather than flaky.
 
@@ -222,7 +237,7 @@ Output **only** a single valid JSON object. No markdown fences, no preamble. Mus
   "failures": [
     {
       "test": "Test name from spec.title",
-      "suite": "describe block title",
+      "suite": "Describe path as Step 1 prints it: outer > inner",
       "spec_file": "tests/playwright/src/specs/example.spec.ts",
       "line": 298,
       "duration_ms": 10006,
@@ -267,13 +282,14 @@ Output **only** a single valid JSON object. No markdown fences, no preamble. Mus
 ### Field requirements
 
 - `failures[].error`: First line of error.message only, ANSI escapes stripped — not the full stack trace
-- `failures[].suite`: The `describe` title only. The outermost Playwright suite
+- `failures[].suite`: The `describe` path exactly as Step 1 prints it, with every
+  level of nested blocks (`outer > inner`). The outermost Playwright suite
   is the spec file path, which `spec_file` already carries — repeating it here
   makes the Slack line read `tests\playwright\...spec.ts > Network smoke tests`.
 - `failures[].spec_file`: Repo-relative path with forward slashes, even when the
   report came from a Windows runner.
-- `failures[].attempts`: How many times the test ran and failed (1 when retries
-  are off). Each test appears **once** regardless of this number. Identical
+- `failures[].attempts`: How many times the test ran and failed, over all the
+  projects it failed in (1 when retries are off). Each test appears **once** regardless of this number. Identical
   failures across every retry argue against `flaky`.
 - `failures[].status`: The last result's Playwright status — `failed`,
   `timedOut`, or `interrupted`. `interrupted` means the run was cut short
@@ -319,8 +335,8 @@ Output **only** a single valid JSON object. No markdown fences, no preamble. Mus
   in the report or the pipeline name. **Omit a key rather than invent it**: a
   wrong `commit` sends someone bisecting the wrong range, and nothing downstream
   needs these fields to be present.
-- `truncated` / `truncated_count`: Only when more than 20 failures exist. Omit
-  both otherwise.
+- `truncated` / `truncated_count`: Only when Step 1 printed more than 20 records;
+  the count is the number you did not report. Omit both otherwise.
 
 ## Slack formatting (post-processing step)
 
@@ -351,7 +367,8 @@ keep reporting failures in test order.
 | `--max-bytes N` | `{"text": ...}`, the overview fitted to N bytes of JSON-encoded text | a size-capped Tekton result |
 
 A post-processing step may add `run_started` (ISO 8601) and `unanalysed`
-(`[{test, spec_file, line}]`, failed tests past the 20-failure budget) to the
+(`[{test, suite, spec_file, line}]`, failed tests past the 20-failure budget;
+`suite` tells apart same-titled tests in one file) to the
 JSON; the digest shows the start time and lists those tests without a verdict.
 
 ## Constraints
@@ -360,7 +377,7 @@ JSON; the digest shows the start time and lists those tests without a verdict.
 - **No file modifications** — read-only analysis
 - **Single pass** — analyze once, output once
 - **JSON only** — entire stdout must be a single parseable JSON object
-- **Budget**: process up to 20 failures in order; add `"truncated": true` and `"truncated_count"` if more exist
+- **Budget**: process the first 20 records in the order Step 1 prints them, top-level errors included — no fewer; add `"truncated": true` and `"truncated_count"` if more exist
 - **Trace budget**: Layers 1 and 2 are cheap and cover every failure; traces are
   not. On a run with many unexplained failures, spend traces on the
   `regression` and `infra` candidates — those decide whether the release ships —
