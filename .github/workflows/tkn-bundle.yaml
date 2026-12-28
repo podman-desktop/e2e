@@ -11,6 +11,9 @@ on:
       - 'plans/**'
       - 'e2e-runner/**'
       - 'qe-on-duty-reporter/**'
+      - 'agent-runner/**'
+      - 'evaluation-agent/**'
+      - '.skills/**'
       - '!.github/workflows/tkn-bundle.yaml'
   pull_request:
     branches: [ main ]
@@ -20,6 +23,9 @@ on:
       - 'plans/**'
       - 'e2e-runner/**'
       - 'qe-on-duty-reporter/**'
+      - 'agent-runner/**'
+      - 'evaluation-agent/**'
+      - '.skills/**'
       - '!.github/workflows/tkn-bundle.yaml'
 
 jobs:
