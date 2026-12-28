@@ -45,7 +45,7 @@ jobs:
           persist-credentials: false
 
       - name: Log in to ghcr.io
-        uses: redhat-actions/podman-login@4934294ad0449894bcd1e9f191899d7292469603 # v1
+        uses: redhat-actions/podman-login@7719287bc958425c28c9137c5c95a2c13dae854b # v2.0.1
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
